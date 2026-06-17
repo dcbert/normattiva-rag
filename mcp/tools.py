@@ -1,17 +1,14 @@
-"""Tool definitions and implementations for the Normattiva MCP Server.
+"""Tool definitions for Normattiva MCP Server.
 
-These tools will eventually call into the real RAG retriever.
-For now they contain working stubs + clear TODOs.
+Now using real filesystem search over saved Markdown files.
 """
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 
-# This will be replaced with real retriever later
-# from rag.retriever import search_laws as real_search_laws
+from rag.filesystem_search import search_filesystem, get_file_by_urn
 
 
 def get_tools_server() -> FastMCP:
-    """Create and configure the MCP server with all tools."""
     mcp = FastMCP("Normattiva RAG - Italian Law")
 
     @mcp.tool()
@@ -23,136 +20,103 @@ def get_tools_server() -> FastMCP:
         after_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Search Italian legislation using natural language.
+        Search Italian legislation using natural language over the local Markdown corpus.
 
-        Args:
-            query: Natural language query (e.g. "diritto al risarcimento danni", "lavoro agile 2025")
-            limit: Max number of results to return
-            vigente_only: Only return currently in-force laws
-            collection: Filter by collection (e.g. "Codici", "Decreti Legislativi")
-            after_date: Only laws published after this date (YYYY-MM-DD)
-
-        Returns:
-            List of matching laws with metadata and relevance score
+        The search runs directly on files saved in data/processed/.
         """
-        # TODO: Replace with real hybrid retriever call
-        # return real_search_laws(query, limit=limit, vigente_only=vigente_only, ...)
-
-        return [
-            {
-                "urn": "urn:nir:stato:legge:2023-12-15;123",
-                "titolo": "Disposizioni in materia di lavoro agile e smart working",
-                "tipo": "LEGGE",
-                "data": "2023-12-15",
-                "vigente": True,
-                "score": 0.92,
-                "snippet": "Il datore di lavoro deve garantire...",
-                "collection": "Leggi ordinarie",
-            },
-            {
-                "urn": "urn:nir:stato:decreto.legislativo:2022-06-30;104",
-                "titolo": "Attuazione della direttiva (UE) 2019/1152 relativa a condizioni di lavoro trasparenti",
-                "tipo": "DECRETO LEGISLATIVO",
-                "data": "2022-06-30",
-                "vigente": True,
-                "score": 0.87,
-                "snippet": "Il lavoratore ha diritto...",
-                "collection": "Decreti Legislativi",
-            },
-        ][:limit]
+        return search_filesystem(
+            query=query,
+            limit=limit,
+            vigente_only=vigente_only,
+            collection=collection,
+            after_date=after_date,
+        )
 
     @mcp.tool()
     def get_law_by_urn(urn: str) -> Dict[str, Any]:
         """
-        Retrieve full metadata and consolidated text for a specific law by its URN.
-
-        Args:
-            urn: The canonical URN of the act (e.g. urn:nir:stato:legge:2023-12-15;123)
-
-        Returns:
-            Full act metadata + consolidated text (or summary if very long)
+        Retrieve full content of a law by its canonical URN.
         """
-        # TODO: Connect to real retriever / database
+        doc = get_file_by_urn(urn)
+        if not doc:
+            return {"error": "Law not found", "urn": urn}
+
         return {
-            "urn": urn,
-            "titolo": "Disposizioni in materia di lavoro agile e smart working",
-            "tipo": "LEGGE",
-            "data_emanazione": "2023-12-15",
-            "vigente": True,
-            "testo_consolidato": "[Full consolidated text would be returned here...]\n\nArt. 1 ...\nArt. 2 ...",
-            "ultima_modifica": "2025-03-10",
-            "gazzetta_ufficiale": "GU Serie Generale n. 298 del 22-12-2023",
+            "urn": doc.get("urn"),
+            "titolo": doc.get("titolo"),
+            "tipo": doc.get("tipo"),
+            "data": doc.get("data_emanazione") or doc.get("data"),
+            "vigente": doc.get("vigente", True),
+            "testo": doc.get("body", ""),
+            "file_path": doc.get("file_path"),
         }
 
     @mcp.tool()
     def get_article(urn: str, article_num: str) -> Dict[str, Any]:
         """
-        Get a specific article from a law with surrounding context.
-
-        Args:
-            urn: URN of the parent act
-            article_num: Article number (e.g. "5", "2043-bis")
-
-        Returns:
-            Article text + metadata + amendment history
+        Get a specific article. (Basic version - can be improved later)
         """
-        return {
-            "urn": urn,
-            "article_num": article_num,
-            "heading": "Responsabilità civile",
-            "text": "Chiunque cagiona danno ad altri...",
-            "vigente": True,
-            "amended_by": ["urn:nir:stato:legge:2024-..."],
-            "context_before": "Art. 4 ...",
-            "context_after": "Art. 6 ...",
-        }
+        doc = get_file_by_urn(urn)
+        if not doc:
+            return {"error": "Law not found"}
+
+        body = doc.get("body", "")
+        # Simple article extraction
+        import re
+        pattern = rf'(Art(?:icolo)?\.?\s*{re.escape(article_num)}[\s\-–]*)'
+        match = re.search(pattern, body, re.IGNORECASE)
+
+        if match:
+            start = match.start()
+            # Get ~800 chars after the article number
+            snippet = body[start : start + 800]
+            return {
+                "urn": urn,
+                "article_num": article_num,
+                "text": snippet,
+                "source_file": doc.get("file_path"),
+            }
+        else:
+            return {
+                "urn": urn,
+                "article_num": article_num,
+                "error": "Article not found in document",
+            }
 
     @mcp.tool()
     def find_amendments(urn: str, article_num: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        Find all laws and articles that amended a given act (or specific article).
-
-        Args:
-            urn: URN of the target act
-            article_num: Optional - if provided, only amendments to this article
-
-        Returns:
-            List of amending acts with details
+        Placeholder - will be improved when we have amendment graph.
         """
-        return [
-            {
-                "amending_urn": "urn:nir:stato:legge:2025-02-10;18",
-                "amending_title": "Legge di conversione del DL 1/2025",
-                "date": "2025-02-10",
-                "type": "modifica",
-                "target_article": article_num or "multiple",
-            }
-        ]
+        return [{
+            "message": "Amendment tracking not yet implemented in filesystem mode.",
+            "urn": urn
+        }]
 
     @mcp.tool()
     def list_collections() -> List[str]:
-        """List all available collections in the Normattiva corpus."""
-        return [
-            "Codici",
-            "Leggi costituzionali",
-            "Decreti Legislativi",
-            "DL e leggi di conversione",
-            "Testi Unici",
-            "Atti di recepimento direttive UE",
-            "Leggi ordinarie",
-            # ... more
-        ]
+        """List collections that have been ingested."""
+        if not PROCESSED_DIR.exists():
+            return []
+        return [d.name for d in PROCESSED_DIR.iterdir() if d.is_dir()]
 
     @mcp.tool()
     def get_status() -> Dict[str, Any]:
-        """Get current status of the Normattiva RAG system (data freshness, index size, etc.)."""
+        """System status based on filesystem."""
+        total_files = 0
+        if PROCESSED_DIR.exists():
+            for _ in PROCESSED_DIR.rglob("*.md"):
+                total_files += 1
+
         return {
-            "status": "operational",
-            "last_sync": "2026-06-17T14:30:00Z",
-            "total_acts": 284731,
-            "total_articles_indexed": 1240000,
-            "data_source": "dati.normattiva.it (CC-BY 4.0)",
-            "note": "This is currently running with mock data. Real retriever coming soon.",
+            "status": "filesystem_mode",
+            "processed_directory": str(PROCESSED_DIR),
+            "total_markdown_files": total_files,
+            "note": "Searching directly over saved .md files. Vector search can be added later.",
         }
 
     return mcp
+
+
+from pathlib import Path as _Path
+PROCESSED_DIR = _Path(os.getenv("PROCESSED_DIR", "./data/processed"))

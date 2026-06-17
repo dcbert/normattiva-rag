@@ -1,10 +1,7 @@
 """Main ingestion pipeline orchestrator.
 
-Current v1: Download a collection → extract AKN → parse → convert to Markdown + frontmatter.
-Next versions: incremental DB upsert + vector embedding + delta detection.
-
-Run example:
-    python -m ingestion.pipeline --collection "Codici" --tipo V
+Saves processed acts as Markdown + YAML frontmatter files in the filesystem.
+Location: data/processed/<collection>/
 """
 
 import argparse
@@ -16,67 +13,68 @@ from tqdm import tqdm
 
 from .normattiva_client import NormattivaClient
 from .akn_parser import parse_akn_file, convert_to_markdown_with_frontmatter
-from .chunker import chunk_by_article
+
+
+PROCESSED_DIR = Path(os.getenv("PROCESSED_DIR", "./data/processed"))
 
 
 def run_collection_ingestion(
     collection_id: str,
     tipo: str = "V",
-    output_dir: Optional[Path] = None,
-    limit: Optional[int] = None   # For testing: process only N files
+    limit: Optional[int] = None
 ):
     """
-    Full pipeline for one collection.
+    Download a collection, parse AKN, and save as Markdown files.
     """
-    if output_dir is None:
-        output_dir = Path(os.getenv("PROCESSED_DIR", "./data/processed"))
-
     client = NormattivaClient()
 
-    # 1. Download
+    print(f"Starting ingestion for collection: {collection_id} (tipo={tipo})")
+
+    # 1. Download ZIP
     zip_path = client.download_collection(collection_id, formato="AKN", tipo=tipo)
 
-    # 2. Extract
-    print("Extracting AKN XML files...")
+    # 2. Extract XML files
+    print("Extracting AKN files...")
     xml_files = client.extract_akn_files(zip_path)
-    print(f"Found {len(xml_files)} XML files")
+    print(f"Found {len(xml_files)} acts")
 
     if limit:
         xml_files = xml_files[:limit]
+        print(f"Limiting to first {limit} acts for testing")
 
-    processed_dir = output_dir / collection_id.replace(" ", "_")
-    processed_dir.mkdir(parents=True, exist_ok=True)
+    # 3. Create output directory
+    collection_folder = collection_id.replace(" ", "_").replace("/", "_")
+    output_dir = PROCESSED_DIR / collection_folder
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 3. Parse + Convert
-    print("Parsing and converting acts...")
+    processed_count = 0
+
     for xml_file in tqdm(xml_files, desc="Processing acts"):
         try:
             parsed = parse_akn_file(xml_file)
 
-            # Generate nice filename from URN or title
-            safe_name = (parsed.get("urn") or parsed.get("titolo") or xml_file.stem)
-            safe_name = safe_name.replace("/", "_").replace(":", "_")[:150]
+            # Create safe filename from URN or title
+            urn = parsed.get("urn") or "unknown"
+            safe_name = urn.replace(":", "_").replace("/", "_")[:180]
 
-            md_path = processed_dir / f"{safe_name}.md"
+            md_path = output_dir / f"{safe_name}.md"
+
             convert_to_markdown_with_frontmatter(parsed, md_path)
-
-            # Optional: also generate chunks (for future vector phase)
-            # chunks = chunk_by_article(parsed)
-            # You can save chunks to JSONL here later
+            processed_count += 1
 
         except Exception as e:
-            print(f"Error processing {xml_file.name}: {e}")
+            print(f"\nError processing {xml_file.name}: {e}")
             continue
 
-    print(f"\nDone! Processed files saved to: {processed_dir}")
-    return processed_dir
+    print(f"\n✓ Ingestion complete. {processed_count} acts saved to: {output_dir}")
+    return output_dir
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Normattiva RAG Ingestion Pipeline")
-    parser.add_argument("--collection", required=True, help="Collection ID or name (e.g. 'Codici', 'Decreti Legislativi')")
-    parser.add_argument("--tipo", default="V", choices=["V", "O", "M"], help="V=vigente, O=originale, M=multivigente")
-    parser.add_argument("--limit", type=int, default=None, help="Process only first N acts (for testing)")
+    parser = argparse.ArgumentParser(description="Normattiva RAG Filesystem Ingestion")
+    parser.add_argument("--collection", required=True, help="Collection name (e.g. 'Codici', 'Decreti Legislativi')")
+    parser.add_argument("--tipo", default="V", choices=["V", "O", "M"])
+    parser.add_argument("--limit", type=int, default=None, help="Process only first N acts (testing)")
     args = parser.parse_args()
 
     run_collection_ingestion(

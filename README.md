@@ -2,69 +2,58 @@
 
 Self-hosted RAG + Daily Incremental Update Pipeline for Italian Legislation
 
-> **Private repository** — Built for production-grade legal AI on official Normattiva Open Data.
+## Current Approach: Filesystem-based
 
-## Goal
+The project saves all processed acts as **Markdown + YAML frontmatter** files on disk.
+The MCP server searches directly over these files.
 
-Build a high-quality, always-up-to-date **Retrieval-Augmented Generation (RAG)** system over the complete Italian normative corpus from [dati.normattiva.it](https://dati.normattiva.it/).
+This is simple, transparent, and works well without a database initially.
 
-## Current Status (June 17, 2026)
+## How to Use
 
-- [x] Private repo created
-- [x] Ingestion pipeline skeleton (download + AKN parsing)
-- [x] Improved Akoma Ntoso parser with article extraction
-- [x] **Full MCP Server implemented** (`mcp/`)
-- [ ] Real RAG retriever + Postgres + pgvector
-- [ ] Connection of MCP tools to actual search
-
-## MCP Server (Ready to Use)
-
-We have a complete **MCP server** that exposes powerful tools for Italian law.
-
-### Available Tools
-
-| Tool | Description |
-|------|-------------|
-| `search_laws` | Natural language search over legislation |
-| `get_law_by_urn` | Get full consolidated text by URN |
-| `get_article` | Retrieve specific article with context |
-| `find_amendments` | Find what modified a law/article |
-| `list_collections` | List available collections |
-| `get_status` | System health and data stats |
-
-### How to Run the MCP Server
+### 1. Ingest Data (Save MD files)
 
 ```bash
-# 1. Install dependencies
+git clone git@github.com:dcbert/normattiva-rag.git
+cd normattiva-rag
+
 pip install -r requirements.txt
 
-# 2. Run the server (stdio mode for Claude/Cursor)
+# Ingest a collection (saves .md files to data/processed/)
+python -m ingestion.pipeline --collection "Codici" --limit 50
+```
+
+### 2. Run the MCP Server
+
+```bash
 python -m mcp.server
 ```
 
-You can now connect this server in:
-- **Claude Desktop** (Settings → Developer → MCP Servers)
-- **Cursor** / Windsurf / other MCP-compatible editors
+You can now use the tools from Claude, Cursor, etc.
 
-> **Note**: Currently returns high-quality mock data. Real retrieval will be connected once the vector DB layer is ready.
+### Available MCP Tools
+
+- `search_laws(query, ...)` — Searches the local Markdown files
+- `get_law_by_urn(urn)` — Returns full content of a law
+- `get_article(urn, article_num)` — Extracts a specific article
+- `list_collections()`
+- `get_status()`
 
 ## Project Structure
 
 ```
-normattiva-rag/
-├── mcp/
-│   ├── __init__.py
-│   ├── server.py          # Entry point
-│   └── tools.py           # All tool definitions
-├── ingestion/
-├── rag/                 # (coming soon) Real retriever
-├── db/
+data/processed/          # All .md files are saved here
+├── Codici/
+├── Decreti_Legislativi/
 └── ...
+
+mcp/
+rag/filesystem_search.py   # Real search logic over .md files
 ```
 
-## Next Priorities
+## Advantages of Filesystem Approach
 
-1. Build real retriever + Postgres/pgvector storage
-2. Connect MCP tools to the real retriever
-3. Improve parsing quality with real data
-4. Add daily sync scheduler
+- Simple and auditable
+- Easy to inspect individual laws
+- No database needed initially
+- Can later add pgvector on top without changing much
