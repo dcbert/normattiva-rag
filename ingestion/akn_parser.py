@@ -1,67 +1,128 @@
-"""Akoma Ntoso (AKN) XML parser for Normattiva acts.
+"""Akoma Ntoso (AKN) XML parser for Normattiva acts."""
 
-Improved v2:
-- Better namespace handling (common AKN 3.0 namespaces)
-- Richer metadata extraction (FRBRWork/Expression, dates, publication info)
-- Proper article-level structure extraction
-- More robust and documented
-
-Test locally by downloading one act and running parse_akn_file()
-"""
-
+import base64
+import binascii
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import yaml
-import re
+
+from .paths import act_year, emettitore_label, tipo_slug
 
 
-# Common Akoma Ntoso namespaces used by Normattiva
-AKN_NS = {
-    'akn': 'http://docs.oasis-open.org/legaldocml/akn-core/v3.0/os',
-    '': 'http://docs.oasis-open.org/legaldocml/akn-core/v3.0/os',  # default
-}
+AKN_NS = "http://docs.oasis-open.org/legaldocml/ns/akn/3.0"
+NRDFA_NS = "http://www.normattiva.it/rdfa/"
+
+
+def _q(ns: str, tag: str) -> str:
+    return f"{{{ns}}}{tag}"
+
+
+def _local(tag: str) -> str:
+    return tag.split("}")[-1] if "}" in tag else tag
 
 
 def _get_text(element: Optional[ET.Element]) -> str:
-    """Safely get text content from an element."""
-    if element is not None and element.text:
-        return element.text.strip()
+    if element is not None:
+        text = "".join(element.itertext()).strip()
+        if text:
+            return text
+        if element.text:
+            return element.text.strip()
     return ""
 
 
-def _find_any(root: ET.Element, paths: List[str], ns: Dict = None) -> Optional[ET.Element]:
-    """Try multiple XPath paths until one succeeds."""
-    for path in paths:
-        el = root.find(path, ns) if ns else root.find(path)
-        if el is not None:
+def _find_first(root: ET.Element, local_name: str) -> Optional[ET.Element]:
+    for el in root.iter():
+        if _local(el.tag) == local_name:
             return el
     return None
 
 
-def parse_akn_file(xml_path: Path) -> Dict:
-    """
-    Parse a single Normattiva AKN XML file.
-    Returns a rich dict with metadata + structured articles when possible.
-    """
+def _find_all_local(root: ET.Element, local_name: str) -> List[ET.Element]:
+    return [el for el in root.iter() if _local(el.tag) == local_name]
+
+
+def _parse_tipo_from_akn_uri(uri: str) -> Optional[str]:
+    if not uri:
+        return None
+    match = re.search(r"/act/([^/]+)/", uri)
+    if not match:
+        return None
+    return match.group(1).replace("_", " ").upper()
+
+
+def _parse_numero_from_akn_uri(uri: str) -> Optional[str]:
+    if not uri:
+        return None
+    parts = [p for p in uri.strip("/").split("/") if p]
+    if len(parts) >= 2 and re.fullmatch(r"\d+", parts[-1]):
+        return parts[-1]
+    return None
+
+
+def _load_xml_bytes(raw: bytes) -> Tuple[bytes, Optional[str]]:
+    """Decode Normattiva XML payload (plain or base64-encoded)."""
+    stripped = raw.strip()
+    if stripped.startswith(b"<?xml") or stripped.startswith(b"<"):
+        return stripped, None
+
     try:
-        tree = ET.parse(xml_path)
-        root = tree.getroot()
+        decoded = base64.b64decode(stripped, validate=False)
+    except (binascii.Error, ValueError):
+        decoded = b""
+
+    if decoded and (
+        decoded.lstrip().startswith(b"<?xml") or decoded.lstrip().startswith(b"<")
+    ):
+        return decoded, "base64"
+
+    return stripped, None
+
+
+def _parse_akn_root(
+    raw: bytes, source_file: str, xml_bytes: bytes, encoding: Optional[str]
+) -> Dict:
+    try:
+        root = ET.fromstring(xml_bytes)
     except ET.ParseError as e:
-        return {"error": f"XML parse error: {e}", "source_file": str(xml_path)}
+        if len(raw) == 1048576:
+            return {
+                "error": f"XML appears truncated at 1MB (source export limit): {e}",
+                "source_file": source_file,
+            }
+        if encoding == "base64":
+            return {
+                "error": f"Base64-encoded XML could not be parsed: {e}",
+                "source_file": source_file,
+            }
+        return {"error": f"XML parse error: {e}", "source_file": source_file}
 
-    # Register namespaces for easier searching
-    for prefix, uri in AKN_NS.items():
-        ET.register_namespace(prefix, uri)
+    return _parse_akn_root_element(root, source_file)
 
-    ns = AKN_NS
 
-    # Root can be <akomantoso> containing <act>, <bill>, etc.
-    act = root.find('.//akn:act', ns) or root.find('.//act') or root
+def parse_akn_bytes(raw: bytes, source_file: str = "") -> Dict:
+    """Parse AKN XML from raw bytes (plain or base64-encoded)."""
+    xml_bytes, encoding = _load_xml_bytes(raw)
+    result = _parse_akn_root(raw, source_file, xml_bytes, encoding)
+    if "error" in result:
+        return result
+    return result
 
-    metadata = {
-        "source_file": str(xml_path),
+
+def parse_akn_file(xml_path: Path) -> Dict:
+    """Parse a single Normattiva AKN XML file."""
+    return parse_akn_bytes(xml_path.read_bytes(), str(xml_path))
+
+
+def _parse_akn_root_element(root: ET.Element, source_file: str) -> Dict:
+    act = _find_first(root, "act") or root
+
+    metadata: Dict = {
+        "source_file": source_file,
         "urn": None,
+        "codice_redazionale": None,
         "tipo": None,
         "numero": None,
         "data_emanazione": None,
@@ -70,73 +131,74 @@ def parse_akn_file(xml_path: Path) -> Dict:
         "gazzetta_ufficiale": None,
         "data_pubblicazione": None,
     }
-
     articles: List[Dict] = []
 
-    # === 1. Identification / FRBR (most reliable source of URN and basic info) ===
-    identification = _find_any(act, [
-        './/akn:identification',
-        './/identification',
-        './/akn:FRBRWork',
-        './/FRBRWork'
-    ], ns)
-
+    identification = _find_first(act, "identification")
     if identification is not None:
-        # FRBRthis usually contains the canonical URN
-        frbr_this = _find_any(identification, [
-            './/akn:FRBRthis',
-            './/FRBRthis',
-            './/akn:FRBRuri',
-            './/FRBRuri'
-        ], ns)
-        if frbr_this is not None:
-            metadata["urn"] = frbr_this.get("value") or _get_text(frbr_this)
+        for alias in _find_all_local(identification, "FRBRalias"):
+            name = (alias.get("name") or "").lower()
+            value = alias.get("value") or ""
+            if name == "urn:nir" and value:
+                metadata["urn"] = value
+            elif name == "eli" and value:
+                parts = value.strip("/").split("/")
+                for part in parts:
+                    if re.fullmatch(r"\d{2}[A-Z]\d{5}", part):
+                        metadata["codice_redazionale"] = part
+                        break
 
-        # Author / type
-        author = _find_any(identification, ['.//akn:FRBRauthor', './/FRBRauthor'], ns)
-        if author is not None:
-            metadata["tipo"] = author.get("as") or author.get("href", "").split("/")[-1].upper()
+        frbr_uri = _find_first(identification, "FRBRuri")
+        if frbr_uri is not None:
+            uri_value = frbr_uri.get("value") or ""
+            metadata["tipo"] = metadata["tipo"] or _parse_tipo_from_akn_uri(uri_value)
+            metadata["numero"] = metadata["numero"] or _parse_numero_from_akn_uri(uri_value)
 
-        # Date of the work
-        frbr_date = _find_any(identification, ['.//akn:FRBRdate', './/FRBRdate'], ns)
+        frbr_date = _find_first(identification, "FRBRdate")
         if frbr_date is not None:
             metadata["data_emanazione"] = frbr_date.get("date")
 
-    # === 2. Publication info (Gazzetta Ufficiale) ===
-    publication = _find_any(act, ['.//akn:publication', './/publication'], ns)
-    if publication is not None:
-        metadata["gazzetta_ufficiale"] = publication.get("name") or publication.get("showAs")
-        metadata["data_pubblicazione"] = publication.get("date") or publication.get("showAs")
+    for span in root.iter(_q(NRDFA_NS, "span")):
+        prop = span.get("property") or ""
+        if prop == "eli:title":
+            title = span.get("content") or _get_text(span)
+            title = title.strip().strip(".")
+            title = re.sub(r"^\(+", "", title)
+            title = re.sub(r"\)+", "", title)
+            title = re.sub(r"\s*\([^)]*\)\s*$", "", title).strip(" .")
+            if title:
+                metadata["titolo"] = title
+        elif prop == "eli:id_local" and not metadata["codice_redazionale"]:
+            metadata["codice_redazionale"] = span.get("content") or _get_text(span)
+        elif prop == "eli:type_document":
+            resource = span.get("resource") or ""
+            if "#" in resource:
+                metadata["tipo"] = metadata["tipo"] or resource.split("#", 1)[1]
 
-    # === 3. Title / Heading ===
-    title_el = _find_any(act, [
-        './/akn:title',
-        './/title',
-        './/akn:heading',
-        './/heading',
-        './/akn:preface//akn:p'
-    ], ns)
-    if title_el is not None:
+    publication = _find_first(act, "publication")
+    if publication is not None:
+        metadata["gazzetta_ufficiale"] = publication.get("number") or publication.get("name")
+        metadata["data_pubblicazione"] = publication.get("date")
+
+    title_el = act.find(f".//{_q(AKN_NS, 'preface')}/{_q(AKN_NS, 'docTitle')}")
+    if title_el is None:
+        title_el = _find_first(act, "docTitle") or _find_first(act, "title")
+    if title_el is not None and not metadata["titolo"]:
         metadata["titolo"] = _get_text(title_el)
 
-    # === 4. Extract structured articles (best case) ===
-    article_elements = act.findall('.//akn:article', ns) or act.findall('.//article')
+    article_elements = act.findall(f".//{_q(AKN_NS, 'article')}")
+    if not article_elements:
+        article_elements = _find_all_local(act, "article")
 
     for art_el in article_elements:
-        num_el = _find_any(art_el, ['.//akn:num', './/num'], ns)
-        heading_el = _find_any(art_el, ['.//akn:heading', './/heading'], ns)
-
-        article_num = _get_text(num_el) if num_el is not None else ""
-        article_heading = _get_text(heading_el) if heading_el is not None else ""
-
-        # Get all text content inside the article
+        num_el = _find_first(art_el, "num")
+        heading_el = _find_first(art_el, "heading")
+        article_num = _get_text(num_el)
+        article_heading = _get_text(heading_el)
         article_text_parts = []
-        for p in art_el.iter():
-            if p.text and p.text.strip():
-                article_text_parts.append(p.text.strip())
-
+        for node in art_el.iter():
+            if _local(node.tag) == "p" and node.text and node.text.strip():
+                article_text_parts.append(node.text.strip())
         article_text = "\n".join(article_text_parts)
-
         if article_num or article_text:
             articles.append({
                 "num": article_num,
@@ -144,30 +206,41 @@ def parse_akn_file(xml_path: Path) -> Dict:
                 "text": article_text,
             })
 
-    # === 5. Fallback body text if no structured articles found ===
     body_text = ""
     if not articles:
-        # Get substantial text content
         for elem in act.iter():
-            if elem.tag.endswith('p') or elem.tag.endswith('content'):
+            if _local(elem.tag) in ("p", "content"):
                 txt = _get_text(elem)
-                if len(txt) > 20:  # avoid tiny fragments
+                if len(txt) > 20:
                     body_text += txt + "\n\n"
 
     metadata["articles"] = articles
-    metadata["body_text"] = body_text.strip() if body_text else ""
+    metadata["body_text"] = body_text.strip()
     metadata["has_structured_articles"] = len(articles) > 0
 
     return metadata
 
 
-def convert_to_markdown_with_frontmatter(parsed: Dict, output_path: Optional[Path] = None) -> str:
-    """Convert parsed act to high-quality Markdown + YAML frontmatter."""
+def convert_to_markdown_with_frontmatter(
+    parsed: Dict,
+    output_path: Optional[Path] = None,
+    *,
+    collection: Optional[str] = None,
+    formato_richiesta: Optional[str] = None,
+) -> str:
+    """Convert parsed act to Markdown + YAML frontmatter."""
+    urn = parsed.get("urn")
     frontmatter = {
-        "urn": parsed.get("urn"),
+        "urn": urn,
+        "codice_redazionale": parsed.get("codice_redazionale"),
+        "collection": collection,
+        "formato_richiesta": formato_richiesta,
+        "emettitore": emettitore_label(urn),
         "tipo": parsed.get("tipo"),
+        "tipo_slug": tipo_slug(parsed.get("tipo")),
         "numero": parsed.get("numero"),
         "data_emanazione": parsed.get("data_emanazione"),
+        "year": act_year(parsed.get("data_emanazione")),
         "titolo": parsed.get("titolo"),
         "vigente": parsed.get("vigente", True),
         "gazzetta_ufficiale": parsed.get("gazzetta_ufficiale"),
@@ -176,12 +249,13 @@ def convert_to_markdown_with_frontmatter(parsed: Dict, output_path: Optional[Pat
     }
     frontmatter = {k: v for k, v in frontmatter.items() if v is not None}
 
+    title = parsed.get("titolo") or parsed.get("urn") or "Untitled Legislative Act"
     md_lines = [
         "---",
         yaml.dump(frontmatter, allow_unicode=True, sort_keys=False).strip(),
         "---",
         "",
-        f"# {parsed.get('titolo', 'Untitled Legislative Act')}",
+        f"# {title}",
         "",
     ]
 
@@ -204,8 +278,3 @@ def convert_to_markdown_with_frontmatter(parsed: Dict, output_path: Optional[Pat
         output_path.write_text(md_content, encoding="utf-8")
 
     return md_content
-
-
-if __name__ == "__main__":
-    print("Improved akn_parser ready.")
-    print("Usage: from ingestion.akn_parser import parse_akn_file, convert_to_markdown_with_frontmatter")

@@ -152,6 +152,7 @@ Thumbs.db
 
 # Project specific
 raw_data/
+data/
 *.zip
 *.akn
 *.xml

@@ -1,0 +1,3 @@
+{$MCP_DOMAIN} {
+    reverse_proxy normattiva-mcp:8000
+}

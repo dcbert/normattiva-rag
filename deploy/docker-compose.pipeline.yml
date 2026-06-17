@@ -1,0 +1,14 @@
+services:
+  pipeline:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.pipeline
+    environment:
+      RAW_DATA_DIR: /data/raw
+      PROCESSED_DIR: /data/processed
+      DATA_DIR: /data
+      NORMATTIVA_API_BASE: ${NORMATTIVA_API_BASE:-https://api.normattiva.it/t/normattiva.api}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ${DATA_PATH:-../data}:/data
+    entrypoint: ["python", "-m", "ingestion.pipeline"]

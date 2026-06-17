@@ -10,7 +10,7 @@ import re
 def chunk_by_article(parsed_act: Dict) -> List[Dict]:
     """
     Naive but useful first version: split body_text into articles when possible.
-    Returns list of chunk dicts with rich metadata for pgvector.
+    Returns list of chunk dicts with rich metadata for search indexing.
     """
     body = parsed_act.get("body_text", "")
     metadata = {
