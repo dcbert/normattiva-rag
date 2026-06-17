@@ -246,6 +246,7 @@ def convert_to_markdown_with_frontmatter(
         "gazzetta_ufficiale": parsed.get("gazzetta_ufficiale"),
         "data_pubblicazione": parsed.get("data_pubblicazione"),
         "source": "dati.normattiva.it / Normattiva (CC-BY 4.0)",
+        "parse_source": parsed.get("parse_source"),
     }
     frontmatter = {k: v for k, v in frontmatter.items() if v is not None}
 

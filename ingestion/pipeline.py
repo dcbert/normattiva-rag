@@ -21,6 +21,13 @@ from tqdm import tqdm
 from .akn_parser import convert_to_markdown_with_frontmatter, parse_akn_bytes
 from .collections import merge_collections_by_name
 from .normattiva_client import NormattivaClient
+from .truncated_fallback import (
+    extract_act_identifiers,
+    extract_urn_from_raw,
+    is_truncated_parse_error,
+    is_zip_xml_truncated,
+    parse_dettaglio_atto,
+)
 from .paths import (
     act_output_path,
     act_year,
@@ -168,6 +175,7 @@ def run_collection_ingestion(
     processed_count = 0
     skipped_count = 0
     error_count = 0
+    fallback_count = 0
     index_entries: List[Dict] = []
     errors: List[Dict] = []
 
@@ -182,11 +190,39 @@ def run_collection_ingestion(
         try:
             parsed = parse_akn_bytes(raw_xml, source_label)
             if parsed.get("error"):
-                error_count += 1
-                msg = parsed["error"]
-                print(f"\nError parsing {member_name}: {msg}")
-                _log_ingestion_error(collection_id, source_label, msg, errors=errors)
-                continue
+                if is_truncated_parse_error(parsed["error"]) or is_zip_xml_truncated(raw_xml):
+                    ids = extract_act_identifiers(member_name, raw_xml)
+                    if ids:
+                        try:
+                            atto = client.fetch_dettaglio_atto(
+                                ids["codice_redazionale"],
+                                ids["data_gu"],
+                                formato_richiesta=tipo,
+                            )
+                            parsed = parse_dettaglio_atto(
+                                atto,
+                                f"{source_label}#api",
+                                urn=extract_urn_from_raw(raw_xml),
+                            )
+                            fallback_count += 1
+                        except Exception as fetch_err:
+                            error_count += 1
+                            msg = f"Truncated ZIP XML; API fallback failed: {fetch_err}"
+                            print(f"\nError processing {member_name}: {msg}")
+                            _log_ingestion_error(collection_id, source_label, msg, errors=errors)
+                            continue
+                    else:
+                        error_count += 1
+                        msg = f"{parsed['error']} (no identifiers for API fallback)"
+                        print(f"\nError parsing {member_name}: {msg}")
+                        _log_ingestion_error(collection_id, source_label, msg, errors=errors)
+                        continue
+                else:
+                    error_count += 1
+                    msg = parsed["error"]
+                    print(f"\nError parsing {member_name}: {msg}")
+                    _log_ingestion_error(collection_id, source_label, msg, errors=errors)
+                    continue
 
             md_path = unique_path(act_output_path(collection_dir, parsed))
 
@@ -221,7 +257,7 @@ def run_collection_ingestion(
 
     print(
         f"\n✓ Ingestion complete for {collection_id}: "
-        f"{processed_count} new, {skipped_count} skipped, "
+        f"{processed_count} new, {fallback_count} via API fallback, {skipped_count} skipped, "
         f"{error_count} errors, {len(index_entries)} total acts in {collection_dir}"
     )
     if errors:

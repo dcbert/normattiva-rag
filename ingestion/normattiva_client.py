@@ -3,7 +3,9 @@
 Based on the official OpenData endpoints and the excellent work in italia-corpus-script.
 """
 
+import json
 import os
+import re
 import requests
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -134,6 +136,49 @@ class NormattivaClient:
             for member in z.namelist():
                 if member.endswith(".xml"):
                     yield member, z.read(member)
+
+    def _atto_cache_path(
+        self,
+        codice_redazionale: str,
+        data_gu: str,
+        formato_richiesta: str,
+    ) -> Path:
+        cache_dir = Path(os.getenv("DATA_DIR", "./data")) / "cache" / "atto_detail"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        safe_code = re.sub(r"[^A-Za-z0-9]+", "_", codice_redazionale)
+        return cache_dir / f"{safe_code}_{data_gu}_{formato_richiesta}.json"
+
+    def fetch_dettaglio_atto(
+        self,
+        codice_redazionale: str,
+        data_gu: str,
+        formato_richiesta: str = "V",
+        *,
+        use_cache: bool = True,
+    ) -> Dict:
+        """Fetch full act HTML via Normattiva API (used when ZIP XML is truncated)."""
+        cache_path = self._atto_cache_path(codice_redazionale, data_gu, formato_richiesta)
+        if use_cache and cache_path.exists():
+            return json.loads(cache_path.read_text(encoding="utf-8"))
+
+        url = f"{self.base_url}/bff-opendata/v1/api/v1/atto/dettaglio-atto"
+        payload = {
+            "codiceRedazionale": codice_redazionale,
+            "dataGU": data_gu,
+            "formatoRichiesta": formato_richiesta,
+        }
+        resp = self.session.post(url, json=payload, timeout=60)
+        resp.raise_for_status()
+        body = resp.json()
+        atto = (body.get("data") or {}).get("atto")
+        if not atto:
+            raise RuntimeError(
+                f"No act detail returned for {codice_redazionale} ({data_gu})"
+            )
+
+        if use_cache:
+            cache_path.write_text(json.dumps(atto, ensure_ascii=False), encoding="utf-8")
+        return atto
 
     def extract_akn_files(self, zip_path: Path, extract_to: Optional[Path] = None) -> List[Path]:
         """Extract AKN XML files from the downloaded ZIP."""
