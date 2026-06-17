@@ -35,17 +35,34 @@ This project extends the excellent open work from [italia-corpus](https://github
 - **Self-hosted & Private**: Docker Compose, integrates with your RaccBuddy / Umbrel setup
 - **Agent-Ready**: Exposable as a tool for LangGraph agents
 
+## Current Status (June 17, 2026)
+
+- [x] Private repo created
+- [x] High-level plan + architecture documented
+- [x] **Basic ingestion pipeline skeleton added** (runnable today)
+  - `ingestion/normattiva_client.py` — Download collections from official API
+  - `ingestion/akn_parser.py` — Parse Akoma Ntoso XML → metadata + body text
+  - `ingestion/chunker.py` — Basic article-aware chunking
+  - `ingestion/pipeline.py` — Full orchestrator (download → parse → Markdown export)
+- [x] Docker Compose with pgvector/Postgres ready
+- [x] requirements.txt + .env.example
+
+**Next immediate goals**:
+- Test the pipeline on a real small collection
+- Improve AKN parsing (better metadata + article extraction)
+- Move from Markdown export to direct Postgres + pgvector upsert
+- Add proper delta / incremental logic
+
 ## Tech Stack
 
 - **Language**: Python 3.12+
-- **Database**: PostgreSQL + pgvector (your preferred stack)
+- **Database**: PostgreSQL + pgvector
 - **Orchestration**: Docker Compose + cron / Prefect (light)
 - **RAG Framework**: LlamaIndex (metadata-first) or LangGraph
 - **Embeddings**: Local multilingual (BGE-M3 or fine-tuned) or API
 - **LLM**: Local strong model (Qwen2.5 / your existing setup) or Claude-class
-- **Storage (raw)**: Local / MinIO for versioned AKN ZIPs
 
-## Project Structure (Planned)
+## Project Structure
 
 ```
 normattiva-rag/
@@ -54,80 +71,58 @@ normattiva-rag/
 ├── .gitignore
 ├── docker-compose.yml
 ├── requirements.txt
-├── pyproject.toml
-├── ingestion/                 # Pipeline extending italia-corpus-script
-│   ├── pipeline.py
-│   ├── akn_parser.py
-│   ├── normattiva_client.py
-│   ├── db_models.py
-│   └── chunker.py
-├── rag/                     # RAG application layer
-│   ├── retriever.py
-│   ├── query_router.py
-│   ├── prompt_templates.py
-│   └── evaluation/
-├── db/                      # Schema, migrations, seeds
-│   ├── schema.sql
-│   └── alembic/
-├── docker/
+├── .env.example
+├── ingestion/
+│   ├── __init__.py
+│   ├── normattiva_client.py     # API client
+│   ├── akn_parser.py            # Akoma Ntoso parser
+│   ├── chunker.py               # Chunking logic
+│   └── pipeline.py              # Main orchestrator
+├── rag/                     # (future) RAG layer
+├── db/                      # (future) Schema + migrations
 ├── docs/
-│   ├── architecture.md
-│   ├── chunking_strategy.md
-│   └── api_reference.md
-└── tests/
+└── data/                    # Generated (raw + processed)
 ```
 
-## Current Status (June 2026)
-
-- [x] Private repo created on GitHub (dcbert/normattiva-rag)
-- [x] High-level architecture & plan documented
-- [ ] Fork/extend italia-corpus ingestion pipeline
-- [ ] Define Postgres schema (acts, articles, amendments, chunks)
-- [ ] Implement smart chunker with rich metadata
-- [ ] Basic hybrid retriever + simple UI prototype
-- [ ] Daily sync job (Dockerized)
-- [ ] Integration hooks for RaccBuddy / LangGraph
-
-## Next Steps (Prioritized)
-
-1. **Week 1**: Deep-dive into Normattiva API + italia-corpus-script. Reproduce local ingestion of one collection (e.g. recent DL or Codice Civile).
-2. **Week 1-2**: Design & implement core DB schema + article-level chunking with metadata.
-3. **Week 2-3**: Build ingestion pipeline that upserts to Postgres + pgvector (incremental).
-4. **Week 3+**: RAG layer (LlamaIndex custom retriever with filters) + evaluation harness.
-5. **Ongoing**: Temporal queries, amendment graph, agent tool exposure, monitoring.
-
-## How to Run (Once Implemented)
+## How to Run the Ingestion Pipeline (Today)
 
 ```bash
 # 1. Clone
 git clone git@github.com:dcbert/normattiva-rag.git
 cd normattiva-rag
 
-# 2. Setup env
+# 2. Setup environment
 cp .env.example .env
-# Edit: DATABASE_URL, NORMATTIVA_API_*, etc.
+# (Optional) Edit paths if needed
 
-# 3. Start stack
-docker compose up -d
+# 3. (Recommended) Start Postgres/pgvector
+docker compose up -d db
 
-# 4. Run ingestion for first time (or daily via cron)
-python -m ingestion.pipeline --collection "Codici" --full
+# 4. Install Python dependencies
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
 
-# 5. Query via simple UI or API
+# 5. Run pipeline on a collection (example: first few acts of "Codici")
+python -m ingestion.pipeline --collection "Codici" --tipo V --limit 5
+
+# Output will go to ./data/processed/Codici/
 ```
+
+**Note**: The first run will download a full collection ZIP (can be large). Use `--limit` for quick testing.
+
+## Next Development Steps (Prioritized)
+
+1. **Test & improve parsing** on real data (better title/URN extraction, proper article splitting).
+2. **Add Postgres upsert** (acts + articles tables) instead of just Markdown files.
+3. **Implement incremental/delta logic** (only process changed acts).
+4. **Rich chunking + embedding** into pgvector.
+5. **Build simple RAG retriever** with metadata filters.
+6. **Daily scheduler** + monitoring.
 
 ## License & Attribution
 
-- Code: MIT (or your preferred)
-- Data: CC-BY 4.0 — **must attribute** "Fonte: dati.normattiva.it / Normattiva - dati.normattiva.it"
-- Built on top of [italia-corpus](https://github.com/ahmeabd/italia-corpus) (public domain data + MIT script)
+- Code: MIT
+- Data: CC-BY 4.0 — must attribute "Fonte: dati.normattiva.it / Normattiva"
+- Built on top of community work in italia-corpus
 
-## Contributing
-
-This is currently a personal/production project. Issues and PRs welcome once it stabilizes.
-
-## Contact / Context
-
-Part of broader self-hosted AI infrastructure (RaccBuddy, MinerSentinel, etc.).
-
-**Status**: Active development started June 2026.
+**Status**: Active development — basic pipeline skeleton is live and runnable.
