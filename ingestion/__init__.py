@@ -1,0 +1,1 @@
+"""Normattiva RAG Ingestion Pipeline"""
