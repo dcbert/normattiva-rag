@@ -8,121 +8,63 @@ Self-hosted RAG + Daily Incremental Update Pipeline for Italian Legislation
 
 Build a high-quality, always-up-to-date **Retrieval-Augmented Generation (RAG)** system over the complete Italian normative corpus from [dati.normattiva.it](https://dati.normattiva.it/).
 
-The system will:
-- Ingest and parse **Akoma Ntoso (AKN)** XML (rich hierarchical legal structure)
-- Maintain a living Postgres + pgvector database with article-level chunks and rich metadata
-- Support **incremental daily updates** (new laws + amendments)
-- Enable precise legal queries with citations, temporal filtering ("as of date X"), and "vigente" status
-- Be fully self-hosted (Docker, your existing stack)
-
-This project extends the excellent open work from [italia-corpus](https://github.com/ahmeabd/italia-corpus) and [italia-corpus-script](https://github.com/ahmeabd/italia-corpus-script).
-
-## Why This Matters
-
-- Normattiva data is now **CC-BY 4.0** (full open since Jan 2026)
-- >280,000 acts, hundreds of thousands of articles
-- Legal RAG requires structure preservation, temporal awareness, and strong citation discipline
-- Existing community pipeline already solves daily sync from the official API
-
-## Key Features (Target)
-
-- **Ingestion Pipeline**: Daily job pulling from Normattiva OpenData API (AKN preferred)
-- **Structured Storage**: Postgres tables for acts, articles/provisions, amendments (graph-friendly)
-- **Smart Chunking**: Hierarchical (act → section → article) + rich metadata for filtering
-- **Hybrid Search**: Semantic (pgvector) + full-text + metadata filters (vigente, date range, act type, URN)
-- **Temporal Queries**: Point-in-time retrieval and amendment history
-- **Strong Citations**: Every answer links back to official URN/ELI on normattiva.it
-- **Self-hosted & Private**: Docker Compose, integrates with your RaccBuddy / Umbrel setup
-- **Agent-Ready**: Exposable as a tool for LangGraph agents
-
 ## Current Status (June 17, 2026)
 
 - [x] Private repo created
-- [x] High-level plan + architecture documented
-- [x] **Basic ingestion pipeline skeleton added** (runnable today)
-  - `ingestion/normattiva_client.py` — Download collections from official API
-  - `ingestion/akn_parser.py` — Parse Akoma Ntoso XML → metadata + body text
-  - `ingestion/chunker.py` — Basic article-aware chunking
-  - `ingestion/pipeline.py` — Full orchestrator (download → parse → Markdown export)
-- [x] Docker Compose with pgvector/Postgres ready
-- [x] requirements.txt + .env.example
+- [x] Ingestion pipeline skeleton (download + AKN parsing)
+- [x] Improved Akoma Ntoso parser with article extraction
+- [x] **Full MCP Server implemented** (`mcp/`)
+- [ ] Real RAG retriever + Postgres + pgvector
+- [ ] Connection of MCP tools to actual search
 
-**Next immediate goals**:
-- Test the pipeline on a real small collection
-- Improve AKN parsing (better metadata + article extraction)
-- Move from Markdown export to direct Postgres + pgvector upsert
-- Add proper delta / incremental logic
+## MCP Server (Ready to Use)
 
-## Tech Stack
+We have a complete **MCP server** that exposes powerful tools for Italian law.
 
-- **Language**: Python 3.12+
-- **Database**: PostgreSQL + pgvector
-- **Orchestration**: Docker Compose + cron / Prefect (light)
-- **RAG Framework**: LlamaIndex (metadata-first) or LangGraph
-- **Embeddings**: Local multilingual (BGE-M3 or fine-tuned) or API
-- **LLM**: Local strong model (Qwen2.5 / your existing setup) or Claude-class
+### Available Tools
+
+| Tool | Description |
+|------|-------------|
+| `search_laws` | Natural language search over legislation |
+| `get_law_by_urn` | Get full consolidated text by URN |
+| `get_article` | Retrieve specific article with context |
+| `find_amendments` | Find what modified a law/article |
+| `list_collections` | List available collections |
+| `get_status` | System health and data stats |
+
+### How to Run the MCP Server
+
+```bash
+# 1. Install dependencies
+pip install -r requirements.txt
+
+# 2. Run the server (stdio mode for Claude/Cursor)
+python -m mcp.server
+```
+
+You can now connect this server in:
+- **Claude Desktop** (Settings → Developer → MCP Servers)
+- **Cursor** / Windsurf / other MCP-compatible editors
+
+> **Note**: Currently returns high-quality mock data. Real retrieval will be connected once the vector DB layer is ready.
 
 ## Project Structure
 
 ```
 normattiva-rag/
-├── README.md
-├── LICENSE
-├── .gitignore
-├── docker-compose.yml
-├── requirements.txt
-├── .env.example
-├── ingestion/
+├── mcp/
 │   ├── __init__.py
-│   ├── normattiva_client.py     # API client
-│   ├── akn_parser.py            # Akoma Ntoso parser
-│   ├── chunker.py               # Chunking logic
-│   └── pipeline.py              # Main orchestrator
-├── rag/                     # (future) RAG layer
-├── db/                      # (future) Schema + migrations
-├── docs/
-└── data/                    # Generated (raw + processed)
+│   ├── server.py          # Entry point
+│   └── tools.py           # All tool definitions
+├── ingestion/
+├── rag/                 # (coming soon) Real retriever
+├── db/
+└── ...
 ```
 
-## How to Run the Ingestion Pipeline (Today)
+## Next Priorities
 
-```bash
-# 1. Clone
-git clone git@github.com:dcbert/normattiva-rag.git
-cd normattiva-rag
-
-# 2. Setup environment
-cp .env.example .env
-# (Optional) Edit paths if needed
-
-# 3. (Recommended) Start Postgres/pgvector
-docker compose up -d db
-
-# 4. Install Python dependencies
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-# 5. Run pipeline on a collection (example: first few acts of "Codici")
-python -m ingestion.pipeline --collection "Codici" --tipo V --limit 5
-
-# Output will go to ./data/processed/Codici/
-```
-
-**Note**: The first run will download a full collection ZIP (can be large). Use `--limit` for quick testing.
-
-## Next Development Steps (Prioritized)
-
-1. **Test & improve parsing** on real data (better title/URN extraction, proper article splitting).
-2. **Add Postgres upsert** (acts + articles tables) instead of just Markdown files.
-3. **Implement incremental/delta logic** (only process changed acts).
-4. **Rich chunking + embedding** into pgvector.
-5. **Build simple RAG retriever** with metadata filters.
-6. **Daily scheduler** + monitoring.
-
-## License & Attribution
-
-- Code: MIT
-- Data: CC-BY 4.0 — must attribute "Fonte: dati.normattiva.it / Normattiva"
-- Built on top of community work in italia-corpus
-
-**Status**: Active development — basic pipeline skeleton is live and runnable.
+1. Build real retriever + Postgres/pgvector storage
+2. Connect MCP tools to the real retriever
+3. Improve parsing quality with real data
+4. Add daily sync scheduler
