@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl
 
 from normattiva_mcp.auth import StaticTokenVerifier
+from normattiva_mcp.observability import log_tool_call
 from rag.filesystem_search import (
     get_file_by_urn,
     list_ingested_collections,
@@ -53,6 +54,7 @@ def get_tools_server(
         return JSONResponse({"status": "ok", "service": "normattiva-mcp"})
 
     @mcp.tool()
+    @log_tool_call
     def search_laws(
         query: str,
         limit: int = 10,
@@ -70,6 +72,7 @@ def get_tools_server(
         )
 
     @mcp.tool()
+    @log_tool_call
     def get_law_by_urn(urn: str) -> Dict[str, Any]:
         """Retrieve full content of a law by its canonical URN."""
         doc = get_file_by_urn(urn)
@@ -89,6 +92,7 @@ def get_tools_server(
         }
 
     @mcp.tool()
+    @log_tool_call
     def get_article(urn: str, article_num: str) -> Dict[str, Any]:
         """Get a specific article from a law by URN."""
         import re
@@ -118,11 +122,13 @@ def get_tools_server(
         }
 
     @mcp.tool()
+    @log_tool_call
     def list_collections() -> List[Dict[str, Any]]:
         """List ingested collections with act counts and paths."""
         return list_ingested_collections()
 
     @mcp.tool()
+    @log_tool_call
     def list_laws_in_collection(
         collection: str,
         limit: int = 50,
@@ -146,6 +152,7 @@ def get_tools_server(
         return acts[:limit]
 
     @mcp.tool()
+    @log_tool_call
     def find_amendments(urn: str, article_num: Optional[str] = None) -> List[Dict[str, Any]]:
         """Placeholder for amendment graph support."""
         return [{
@@ -154,12 +161,14 @@ def get_tools_server(
         }]
 
     @mcp.tool()
+    @log_tool_call
     def get_status() -> Dict[str, Any]:
         """System status based on filesystem layout and manifest."""
         manifest = load_manifest()
         collections = list_ingested_collections()
         total_files = sum(c.get("act_count", 0) for c in collections)
 
+        search_index = manifest.get("search_index") or {}
         return {
             "status": "filesystem_mode",
             "processed_directory": str(PROCESSED_DIR),
@@ -168,7 +177,12 @@ def get_tools_server(
             "total_markdown_files": total_files,
             "layout": "data/processed/<Collection>/acts/<emettitore>/<tipo>/<year>/<date>_n<numero>.md",
             "manifest_updated_at": manifest.get("updated_at"),
-            "note": "Use list_collections() and list_laws_in_collection() for navigation.",
+            "search_index_file": str(PROCESSED_DIR / "search.db"),
+            "search_index_ready": (PROCESSED_DIR / "search.db").exists(),
+            "search_index_updated_at": search_index.get("updated_at"),
+            "search_index_acts": search_index.get("acts_indexed"),
+            "note": "Use list_collections() and list_laws_in_collection() for navigation. "
+            "Run `python -m ingestion.build_search_index` once for fast body search.",
         }
 
     return mcp

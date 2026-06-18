@@ -134,6 +134,29 @@ cmd_local_mcp() {
   exec python -m normattiva_mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
 }
 
+cmd_recover_truncated() {
+  require_cmd python3
+  [[ -d "$VENV_DIR" ]] || die "Run './scripts/setup.sh local' first"
+
+  # shellcheck disable=SC1091
+  source "$VENV_DIR/bin/activate"
+  export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
+  export DATA_DIR="${DATA_DIR:-$DATA_DIR}"
+  info "Recovering 1MB-truncated acts via Normattiva API"
+  exec python -m ingestion.recover_truncated "$@"
+}
+
+cmd_build_index() {
+  require_cmd python3
+  [[ -d "$VENV_DIR" ]] || die "Run './scripts/setup.sh local' first"
+
+  # shellcheck disable=SC1091
+  source "$VENV_DIR/bin/activate"
+  export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
+  info "Building FTS search index in $PROCESSED_DIR"
+  exec python -m ingestion.build_search_index "$@"
+}
+
 cmd_ingest() {
   require_docker
   [[ -f "$DEPLOY_DIR/.env" ]] || cmd_init
@@ -204,6 +227,8 @@ Usage:
   $0 local                             Create .venv and install Python deps
   $0 local-mcp                         Run MCP locally (HTTP, port 8000)
   $0 ingest [pipeline args...]         Run ingestion via Docker
+  $0 build-index [--collection NAME]   Build SQLite FTS search index (run once after ingest)
+  $0 recover-truncated --collection X  Recover 1MB-truncated ZIP XML via Normattiva API
   $0 mcp up [--tls]                    Start MCP via Docker
   $0 mcp down                          Stop MCP (+ Caddy if running)
   $0 mcp logs                          Follow MCP logs
@@ -228,7 +253,9 @@ main() {
     init)      cmd_init ;;
     local)     cmd_local ;;
     local-mcp) cmd_local_mcp ;;
-    ingest)    cmd_ingest "$@" ;;
+    ingest)       cmd_ingest "$@" ;;
+    build-index)       cmd_build_index "$@" ;;
+    recover-truncated) cmd_recover_truncated "$@" ;;
     mcp)       cmd_mcp "$@" ;;
     -h|--help|help) usage ;;
     *)

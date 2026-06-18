@@ -6,6 +6,7 @@ Based on the official OpenData endpoints and the excellent work in italia-corpus
 import json
 import os
 import re
+import time
 import requests
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -155,6 +156,7 @@ class NormattivaClient:
         formato_richiesta: str = "V",
         *,
         use_cache: bool = True,
+        max_retries: int = 3,
     ) -> Dict:
         """Fetch full act HTML via Normattiva API (used when ZIP XML is truncated)."""
         cache_path = self._atto_cache_path(codice_redazionale, data_gu, formato_richiesta)
@@ -167,18 +169,31 @@ class NormattivaClient:
             "dataGU": data_gu,
             "formatoRichiesta": formato_richiesta,
         }
-        resp = self.session.post(url, json=payload, timeout=60)
-        resp.raise_for_status()
-        body = resp.json()
-        atto = (body.get("data") or {}).get("atto")
-        if not atto:
-            raise RuntimeError(
-                f"No act detail returned for {codice_redazionale} ({data_gu})"
-            )
 
-        if use_cache:
-            cache_path.write_text(json.dumps(atto, ensure_ascii=False), encoding="utf-8")
-        return atto
+        last_error: Optional[Exception] = None
+        for attempt in range(max_retries):
+            try:
+                resp = self.session.post(url, json=payload, timeout=60)
+                resp.raise_for_status()
+                body = resp.json()
+                atto = (body.get("data") or {}).get("atto")
+                if not atto:
+                    raise RuntimeError(
+                        f"No act detail returned for {codice_redazionale} ({data_gu})"
+                    )
+                if use_cache:
+                    cache_path.write_text(
+                        json.dumps(atto, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                return atto
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(
+            f"API fetch failed for {codice_redazionale} ({data_gu}) after {max_retries} tries"
+        ) from last_error
 
     def extract_akn_files(self, zip_path: Path, extract_to: Optional[Path] = None) -> List[Path]:
         """Extract AKN XML files from the downloaded ZIP."""

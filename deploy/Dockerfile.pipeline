@@ -10,6 +10,7 @@ COPY deploy/requirements-pipeline.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY ingestion/ ingestion/
+COPY rag/ rag/
 
 ENV RAW_DATA_DIR=/data/raw
 ENV PROCESSED_DIR=/data/processed

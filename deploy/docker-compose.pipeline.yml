@@ -9,6 +9,8 @@ services:
       DATA_DIR: /data
       NORMATTIVA_API_BASE: ${NORMATTIVA_API_BASE:-https://api.normattiva.it/t/normattiva.api}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TRUNCATED_FALLBACK_WORKERS: ${TRUNCATED_FALLBACK_WORKERS:-4}
+      SKIP_SEARCH_INDEX: ${SKIP_SEARCH_INDEX:-0}
     volumes:
       - ${DATA_PATH:-../data}:/data
     entrypoint: ["python", "-m", "ingestion.pipeline"]

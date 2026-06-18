@@ -21,12 +21,10 @@ from tqdm import tqdm
 from .akn_parser import convert_to_markdown_with_frontmatter, parse_akn_bytes
 from .collections import merge_collections_by_name
 from .normattiva_client import NormattivaClient
-from .truncated_fallback import (
-    extract_act_identifiers,
-    extract_urn_from_raw,
-    is_truncated_parse_error,
-    is_zip_xml_truncated,
-    parse_dettaglio_atto,
+from .truncated_recovery import (
+    RecoveryResult,
+    recover_truncated_acts,
+    truncated_act_from_member,
 )
 from .paths import (
     act_output_path,
@@ -64,6 +62,24 @@ def _write_json(path: Path, data: Dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _emit_error(
+    collection: str,
+    source_file: str,
+    error: str,
+    *,
+    errors: List[Dict],
+    console_budget: Dict[str, int],
+) -> None:
+    _log_ingestion_error(collection, source_file, error, errors=errors)
+    limit = 5
+    if console_budget.get("printed", 0) < limit:
+        print(f"\n  error: {source_file}: {error}")
+        console_budget["printed"] = console_budget.get("printed", 0) + 1
+    elif console_budget.get("printed", 0) == limit:
+        console_budget["printed"] = limit + 1
+        print("\n  (suppressing further error lines — see data/ingestion_errors.jsonl)")
+
+
 def _log_ingestion_error(
     collection: str,
     source_file: str,
@@ -96,6 +112,7 @@ def _index_entry(parsed: Dict, md_path: Path, collection_dir: Path) -> Dict:
         "data_emanazione": parsed.get("data_emanazione"),
         "year": act_year(parsed.get("data_emanazione")),
         "codice_redazionale": parsed.get("codice_redazionale"),
+        "vigente": parsed.get("vigente", True),
         "file": _relative(md_path, collection_dir),
     }
 
@@ -123,6 +140,22 @@ def _update_manifest(
     }
     manifest["total_acts"] = sum(c.get("act_count", 0) for c in collections.values())
     _write_json(manifest_path, manifest)
+
+
+def _update_search_index(
+    collection_slug: str,
+    collection_dir: Path,
+    entries: List[Dict],
+) -> None:
+    if os.getenv("SKIP_SEARCH_INDEX", "").lower() in {"1", "true", "yes"}:
+        return
+    try:
+        from rag.search_index import index_collection_entries
+
+        indexed = index_collection_entries(collection_slug, collection_dir, entries)
+        print(f"  Search index updated ({indexed:,} acts in FTS)")
+    except Exception as exc:
+        print(f"  Warning: search index update failed: {exc}")
 
 
 def _write_collection_index(
@@ -175,9 +208,10 @@ def run_collection_ingestion(
     processed_count = 0
     skipped_count = 0
     error_count = 0
-    fallback_count = 0
     index_entries: List[Dict] = []
     errors: List[Dict] = []
+    console_budget: Dict[str, int] = {"printed": 0}
+    pending_truncated = []
 
     xml_iter = client.iter_akn_xml_members(zip_path)
     progress_total = limit or total_in_zip
@@ -190,39 +224,16 @@ def run_collection_ingestion(
         try:
             parsed = parse_akn_bytes(raw_xml, source_label)
             if parsed.get("error"):
-                if is_truncated_parse_error(parsed["error"]) or is_zip_xml_truncated(raw_xml):
-                    ids = extract_act_identifiers(member_name, raw_xml)
-                    if ids:
-                        try:
-                            atto = client.fetch_dettaglio_atto(
-                                ids["codice_redazionale"],
-                                ids["data_gu"],
-                                formato_richiesta=tipo,
-                            )
-                            parsed = parse_dettaglio_atto(
-                                atto,
-                                f"{source_label}#api",
-                                urn=extract_urn_from_raw(raw_xml),
-                            )
-                            fallback_count += 1
-                        except Exception as fetch_err:
-                            error_count += 1
-                            msg = f"Truncated ZIP XML; API fallback failed: {fetch_err}"
-                            print(f"\nError processing {member_name}: {msg}")
-                            _log_ingestion_error(collection_id, source_label, msg, errors=errors)
-                            continue
-                    else:
-                        error_count += 1
-                        msg = f"{parsed['error']} (no identifiers for API fallback)"
-                        print(f"\nError parsing {member_name}: {msg}")
-                        _log_ingestion_error(collection_id, source_label, msg, errors=errors)
-                        continue
-                else:
-                    error_count += 1
-                    msg = parsed["error"]
-                    print(f"\nError parsing {member_name}: {msg}")
-                    _log_ingestion_error(collection_id, source_label, msg, errors=errors)
+                truncated = truncated_act_from_member(
+                    member_name, raw_xml, zip_path=zip_path
+                )
+                if truncated:
+                    pending_truncated.append(truncated)
                     continue
+                error_count += 1
+                msg = parsed["error"]
+                _emit_error(collection_id, source_label, msg, errors=errors, console_budget=console_budget)
+                continue
 
             md_path = unique_path(act_output_path(collection_dir, parsed))
 
@@ -242,9 +253,32 @@ def run_collection_ingestion(
 
         except Exception as e:
             error_count += 1
-            print(f"\nError processing {member_name}: {e}")
-            _log_ingestion_error(collection_id, source_label, str(e), errors=errors)
+            _emit_error(collection_id, source_label, str(e), errors=errors, console_budget=console_budget)
             continue
+
+    recovery: RecoveryResult | None = None
+    if pending_truncated:
+        print(
+            f"\n{len(pending_truncated):,} acts have 1MB-truncated ZIP XML — "
+            "recovering via Normattiva API (cached responses reused on retry)..."
+        )
+
+        def on_recovery_error(msg: str) -> None:
+            _emit_error(collection_id, collection_id, msg, errors=errors, console_budget=console_budget)
+
+        recovery = recover_truncated_acts(
+            pending_truncated,
+            collection_id=collection_id,
+            collection_dir=collection_dir,
+            tipo=tipo,
+            skip_existing=skip_existing,
+            on_error=on_recovery_error,
+        )
+        processed_count += recovery.processed
+        skipped_count += recovery.skipped
+        error_count += recovery.errors
+        for parsed, md_path in recovery.recovered:
+            index_entries.append(_index_entry(parsed, md_path, collection_dir))
 
     _write_collection_index(collection_id, collection_dir, tipo, index_entries)
     _update_manifest(
@@ -254,11 +288,13 @@ def run_collection_ingestion(
         len(index_entries),
         numero_atti=total_in_zip if not limit else None,
     )
+    _update_search_index(collection_dir.name, collection_dir, index_entries)
 
+    api_recovered = (recovery.processed + recovery.skipped) if recovery else 0
     print(
         f"\n✓ Ingestion complete for {collection_id}: "
-        f"{processed_count} new, {fallback_count} via API fallback, {skipped_count} skipped, "
-        f"{error_count} errors, {len(index_entries)} total acts in {collection_dir}"
+        f"{processed_count:,} new, {api_recovered:,} recovered via API, {skipped_count:,} skipped, "
+        f"{error_count:,} errors, {len(index_entries):,} total acts in {collection_dir}"
     )
     if errors:
         print(f"  Errors logged to {ERRORS_LOG}")

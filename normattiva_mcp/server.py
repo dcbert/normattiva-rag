@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from .observability import log_startup, setup_logging
 from .tools import get_tools_server
 
 
@@ -55,6 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     api_token = os.getenv("MCP_API_TOKEN") or None
+    processed_dir = os.getenv("PROCESSED_DIR", "./data/processed")
+
+    setup_logging()
+    log_startup(processed_dir)
 
     mcp = get_tools_server(
         host=args.host,
