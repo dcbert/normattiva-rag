@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
+from tqdm import tqdm
 
 
 PROCESSED_DIR = Path(os.getenv("PROCESSED_DIR", "./data/processed"))
@@ -332,57 +333,81 @@ class FTSDatabase:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _delete_fts_urns(conn: sqlite3.Connection, urns: List[str]) -> None:
+        """Bulk-delete FTS rows. Per-row DELETE is very slow on large indexes."""
+        if not urns:
+            return
+        chunk_size = 500
+        for offset in range(0, len(urns), chunk_size):
+            chunk = urns[offset : offset + chunk_size]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(
+                f"DELETE FROM act_body_fts WHERE urn IN ({placeholders})",
+                chunk,
+            )
+
     def remove_collection(self, collection_slug: str) -> None:
         with self._lock:
             conn = self._connect()
             try:
-                urns = [
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT urn FROM acts WHERE collection_slug = ?",
-                        (collection_slug,),
+                conn.execute(
+                    """
+                    DELETE FROM act_body_fts
+                    WHERE urn IN (
+                        SELECT urn FROM acts WHERE collection_slug = ?
                     )
-                ]
-                if urns:
-                    conn.executemany(
-                        "DELETE FROM act_body_fts WHERE urn = ?",
-                        [(u,) for u in urns],
-                    )
-                    conn.execute(
-                        "DELETE FROM acts WHERE collection_slug = ?",
-                        (collection_slug,),
-                    )
+                    """,
+                    (collection_slug,),
+                )
+                conn.execute(
+                    "DELETE FROM acts WHERE collection_slug = ?",
+                    (collection_slug,),
+                )
                 conn.commit()
             finally:
                 conn.close()
 
-    def upsert_batch(self, rows: List[Dict[str, Any]]) -> None:
+    def upsert_batch(
+        self,
+        rows: List[Dict[str, Any]],
+        *,
+        conn: Optional[sqlite3.Connection] = None,
+        insert_only: bool = False,
+    ) -> None:
         if not rows:
             return
-        with self._lock:
+
+        own_conn = conn is None
+        if own_conn:
+            self._lock.acquire()
             conn = self._connect()
-            try:
-                conn.executemany(
-                    """
-                    INSERT INTO acts(urn, collection_slug, file_path, titolo, vigente, data_emanazione)
-                    VALUES (:urn, :collection_slug, :file_path, :titolo, :vigente, :data_emanazione)
-                    ON CONFLICT(urn) DO UPDATE SET
-                        collection_slug = excluded.collection_slug,
-                        file_path = excluded.file_path,
-                        titolo = excluded.titolo,
-                        vigente = excluded.vigente,
-                        data_emanazione = excluded.data_emanazione
-                    """,
-                    rows,
-                )
-                conn.executemany("DELETE FROM act_body_fts WHERE urn = ?", [(r["urn"],) for r in rows])
-                conn.executemany(
-                    "INSERT INTO act_body_fts(urn, body) VALUES (:urn, :body)",
-                    rows,
-                )
-                conn.commit()
-            finally:
+
+        try:
+            conn.executemany(
+                """
+                INSERT INTO acts(urn, collection_slug, file_path, titolo, vigente, data_emanazione)
+                VALUES (:urn, :collection_slug, :file_path, :titolo, :vigente, :data_emanazione)
+                ON CONFLICT(urn) DO UPDATE SET
+                    collection_slug = excluded.collection_slug,
+                    file_path = excluded.file_path,
+                    titolo = excluded.titolo,
+                    vigente = excluded.vigente,
+                    data_emanazione = excluded.data_emanazione
+                """,
+                rows,
+            )
+            if not insert_only:
+                self._delete_fts_urns(conn, [r["urn"] for r in rows])
+            conn.executemany(
+                "INSERT INTO act_body_fts(urn, body) VALUES (:urn, :body)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            if own_conn:
                 conn.close()
+                self._lock.release()
 
     def search(
         self,
@@ -617,6 +642,46 @@ def load_manifest(processed_dir: Path = PROCESSED_DIR) -> Dict[str, Any]:
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
+def _fts_row_from_entry(
+    collection_slug: str,
+    collection_dir: Path,
+    entry: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    rel_file = entry.get("file")
+    urn = entry.get("urn")
+    if not rel_file or not urn:
+        return None
+
+    body = entry.get("body")
+    titolo = entry.get("titolo") or ""
+    vigente = entry.get("vigente")
+    data_emanazione = entry.get("data_emanazione")
+
+    file_path = collection_dir / rel_file
+    if body is None:
+        if not file_path.exists():
+            return None
+        parsed = _parse_frontmatter_and_content(file_path)
+        if "error" in parsed:
+            return None
+        body = parsed.get("body", "")
+        titolo = titolo or parsed.get("titolo") or ""
+        vigente = entry.get("vigente", parsed.get("vigente"))
+        data_emanazione = data_emanazione or parsed.get("data_emanazione")
+    elif not file_path.exists():
+        return None
+
+    return {
+        "urn": urn,
+        "collection_slug": collection_slug,
+        "file_path": str(file_path),
+        "titolo": titolo,
+        "vigente": 1 if _normalize_bool(vigente, True) else 0,
+        "data_emanazione": data_emanazione,
+        "body": body,
+    }
+
+
 def index_collection_entries(
     collection_slug: str,
     collection_dir: Path,
@@ -625,6 +690,8 @@ def index_collection_entries(
     fts: Optional[FTSDatabase] = None,
     batch_size: int = 200,
     replace_collection: bool = True,
+    insert_only: bool = False,
+    show_progress: bool = False,
 ) -> int:
     """Build/update FTS rows for one collection from index entries + markdown files."""
     db = fts or FTSDatabase(collection_dir.parent)
@@ -634,32 +701,37 @@ def index_collection_entries(
 
     indexed = 0
     batch: List[Dict[str, Any]] = []
-    for entry in entries:
-        rel_file = entry.get("file")
-        urn = entry.get("urn")
-        if not rel_file or not urn:
-            continue
-        file_path = collection_dir / rel_file
-        if not file_path.exists():
-            continue
-        parsed = _parse_frontmatter_and_content(file_path)
-        if "error" in parsed:
-            continue
-        batch.append({
-            "urn": urn,
-            "collection_slug": collection_slug,
-            "file_path": str(file_path),
-            "titolo": entry.get("titolo") or parsed.get("titolo") or "",
-            "vigente": 1 if _normalize_bool(entry.get("vigente", parsed.get("vigente")), True) else 0,
-            "data_emanazione": entry.get("data_emanazione") or parsed.get("data_emanazione"),
-            "body": parsed.get("body", ""),
-        })
-        if len(batch) >= batch_size:
-            db.upsert_batch(batch)
-            indexed += len(batch)
-            batch.clear()
+    progress: Optional[tqdm] = None
+    if show_progress and entries:
+        progress = tqdm(
+            total=len(entries),
+            desc="  Search index",
+            unit="act",
+            bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]",
+            dynamic_ncols=True,
+            leave=True,
+        )
 
-    if batch:
-        db.upsert_batch(batch)
-        indexed += len(batch)
+    with db._lock:
+        conn = db._connect()
+        try:
+            for entry in entries:
+                row = _fts_row_from_entry(collection_slug, collection_dir, entry)
+                if row is not None:
+                    batch.append(row)
+                    if len(batch) >= batch_size:
+                        db.upsert_batch(batch, conn=conn, insert_only=insert_only)
+                        indexed += len(batch)
+                        batch.clear()
+
+                if progress is not None:
+                    progress.update(1)
+
+            if batch:
+                db.upsert_batch(batch, conn=conn, insert_only=insert_only)
+                indexed += len(batch)
+        finally:
+            conn.close()
+            if progress is not None:
+                progress.close()
     return indexed

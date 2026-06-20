@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import os
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from tqdm import tqdm
-
 from .akn_parser import convert_to_markdown_with_frontmatter, parse_akn_bytes
+from .progress import act_bar, log_info, update_act_stats
 from .normattiva_client import NormattivaClient
 from .paths import act_output_path, unique_path
 from .truncated_fallback import (
@@ -39,11 +37,14 @@ class RecoveryResult:
     skipped: int = 0
     errors: int = 0
     recovered: List[Tuple[Dict, Path]] = None  # type: ignore[assignment]
+    newly_recovered: List[Tuple[Dict, Path]] = None  # type: ignore[assignment]
     error_messages: List[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.recovered is None:
             self.recovered = []
+        if self.newly_recovered is None:
+            self.newly_recovered = []
         if self.error_messages is None:
             self.error_messages = []
 
@@ -132,6 +133,7 @@ def recover_truncated_acts(
     skip_existing: bool = True,
     workers: Optional[int] = None,
     on_error: Optional[Callable[[str], None]] = None,
+    show_progress: bool = True,
 ) -> RecoveryResult:
     """Recover truncated acts in parallel via Normattiva dettaglio-atto API."""
     result = RecoveryResult()
@@ -139,11 +141,7 @@ def recover_truncated_acts(
         return result
 
     pool_size = workers or worker_count()
-    print(
-        f"Recovering {len(acts):,} truncated acts via Normattiva API "
-        f"({pool_size} workers; cache: data/cache/atto_detail/)..."
-    )
-    t0 = time.perf_counter()
+    log_info(f"Using {pool_size} parallel workers", indent=1)
 
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         futures = [
@@ -157,12 +155,19 @@ def recover_truncated_acts(
             )
             for act in acts
         ]
-        with tqdm(total=len(futures), desc="API recovery", unit="act") as bar:
+        bar = (
+            act_bar(desc="API recovery", total=len(futures))
+            if show_progress
+            else None
+        )
+        try:
             for future in as_completed(futures):
                 status, parsed, md_path, err = future.result()
                 if status == "processed" and parsed is not None and md_path is not None:
                     result.processed += 1
-                    result.recovered.append((parsed, md_path))
+                    pair = (parsed, md_path)
+                    result.recovered.append(pair)
+                    result.newly_recovered.append(pair)
                 elif status == "skipped" and parsed is not None and md_path is not None:
                     result.skipped += 1
                     result.recovered.append((parsed, md_path))
@@ -172,12 +177,15 @@ def recover_truncated_acts(
                         result.error_messages.append(err)
                         if on_error:
                             on_error(err)
-                bar.update(1)
-
-    elapsed = time.perf_counter() - t0
-    rate = len(acts) / elapsed if elapsed > 0 else 0.0
-    print(
-        f"API recovery done: {result.processed:,} new, {result.skipped:,} skipped, "
-        f"{result.errors:,} errors in {elapsed / 60:.1f} min ({rate:.1f} acts/s)"
-    )
+                if bar is not None:
+                    bar.update(1)
+                    update_act_stats(
+                        bar,
+                        new=result.processed,
+                        skipped=result.skipped,
+                        errors=result.errors,
+                    )
+        finally:
+            if bar is not None:
+                bar.close()
     return result

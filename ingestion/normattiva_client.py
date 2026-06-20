@@ -8,8 +8,9 @@ import os
 import re
 import time
 import requests
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Iterator, List, Dict, Optional, Tuple
 import zipfile
 import tempfile
 from tqdm import tqdm
@@ -131,12 +132,23 @@ class NormattivaClient:
         with zipfile.ZipFile(zip_path, "r") as z:
             return sum(1 for member in z.namelist() if member.endswith(".xml"))
 
+    @staticmethod
+    def _akn_xml_member_names(z: zipfile.ZipFile) -> List[str]:
+        return [member for member in z.namelist() if member.endswith(".xml")]
+
+    @contextmanager
+    def open_akn_zip(
+        self, zip_path: Path
+    ) -> Iterator[Tuple[zipfile.ZipFile, List[str]]]:
+        """Open a collection ZIP once and expose its AKN XML member list."""
+        with zipfile.ZipFile(zip_path, "r") as z:
+            yield z, self._akn_xml_member_names(z)
+
     def iter_akn_xml_members(self, zip_path: Path):
         """Yield (member_name, raw_bytes) for each AKN XML inside a collection ZIP."""
-        with zipfile.ZipFile(zip_path, "r") as z:
-            for member in z.namelist():
-                if member.endswith(".xml"):
-                    yield member, z.read(member)
+        with self.open_akn_zip(zip_path) as (z, members):
+            for member in members:
+                yield member, z.read(member)
 
     def _atto_cache_path(
         self,
