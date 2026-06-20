@@ -30,7 +30,60 @@ INDEX_FILE = "index.json"
 SEARCH_DB_FILE = "search.db"
 
 _FTS_TOKEN_RE = re.compile(r"[^\w]+", re.UNICODE)
+_OR_SPLIT_RE = re.compile(r"\s+or\s+", re.IGNORECASE)
+_SEARCH_STOPWORDS = frozenset({
+    "a", "ad", "al", "alla", "alle", "allo", "ai", "agli", "all", "degli", "dei", "del",
+    "della", "delle", "dello", "di", "da", "e", "ed", "o", "or", "il", "lo", "la", "le",
+    "i", "gli", "un", "una", "uno", "in", "con", "su", "per", "tra", "fra", "che", "non",
+})
 LOG = logging.getLogger("normattiva.search")
+_last_search_stats: Dict[str, Any] = {}
+_search_stats_lock = threading.Lock()
+
+
+def _format_search_kv(pairs: Dict[str, Any]) -> str:
+    parts = []
+    for key, value in pairs.items():
+        if value is None:
+            rendered = "—"
+        elif isinstance(value, bool):
+            rendered = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            rendered = str(value)
+        elif isinstance(value, str) and (
+            any(ch.isspace() for ch in value) or any(ch in '="' for ch in value)
+        ):
+            rendered = json.dumps(value, ensure_ascii=False)
+        else:
+            rendered = str(value)
+        parts.append(f"{key}={rendered}")
+    return " ".join(parts)
+
+
+def _log_search(stats: Dict[str, Any]) -> None:
+    from rag.log_context import get_call_id
+
+    fields: Dict[str, Any] = {
+        "query": stats.get("query"),
+        "collection": stats.get("collection") or "—",
+        "metadata_hits": stats.get("metadata_hits", 0),
+        "fts_hits": stats.get("fts_hits", 0),
+        "returned": stats.get("returned", 0),
+        "metadata_ms": stats.get("metadata_ms", 0),
+        "fts_ms": stats.get("fts_ms", 0),
+        "snippet_ms": stats.get("snippet_ms", 0),
+        "total_ms": stats.get("total_ms", 0),
+    }
+    call_id = get_call_id()
+    if call_id:
+        fields["id"] = call_id
+    top_hits = stats.get("top_hits") or []
+    if top_hits:
+        fields["top"] = "; ".join(
+            f"{hit.get('titolo') or '?'} (score={hit.get('score', '—')})"
+            for hit in top_hits[:3]
+        )
+    LOG.info("search %s", _format_search_kv(fields))
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,33 +134,77 @@ def _collection_matches_record(record: ActRecord, collection: str) -> bool:
     return False
 
 
+def _query_tokens(text: str, *, min_len: int = 2) -> List[str]:
+    tokens = []
+    for token in _FTS_TOKEN_RE.split(text.lower()):
+        if len(token) < min_len or token in _SEARCH_STOPWORDS:
+            continue
+        tokens.append(token)
+    return tokens
+
+
+def _is_urn_query(query_lower: str) -> bool:
+    return query_lower.startswith("urn:")
+
+
+def _should_scan_metadata(query_lower: str, *, fts_available: bool) -> bool:
+    """Full-catalog metadata scan is O(n); skip when FTS can answer body queries."""
+    if _is_urn_query(query_lower):
+        return True
+    if not fts_available:
+        return True
+    tokens = _query_tokens(query_lower)
+    # Short queries may target titles, law numbers, or tipo labels.
+    return len(tokens) <= 2
+
+
+def _should_use_fts(query_lower: str, *, fts_available: bool) -> bool:
+    return fts_available and not _is_urn_query(query_lower)
+
+
 def _score_metadata_match(query_lower: str, record: ActRecord) -> float:
     title = (record.titolo or "").lower()
     urn = (record.urn or "").lower()
     tipo = (record.tipo or "").lower()
 
-    title_match = query_lower in title
-    urn_match = query_lower in urn
-    tipo_match = query_lower in tipo
+    if query_lower.startswith("urn:"):
+        if query_lower not in urn:
+            return 0.0
+        return 0.8
 
-    if not (title_match or urn_match or tipo_match):
+    tokens = _query_tokens(query_lower)
+    if not tokens:
         return 0.0
 
     score = 0.0
-    if title_match:
-        score += 0.6
-    if urn_match:
-        score += 0.5
-    if tipo_match:
-        score += 0.35
-    if query_lower == title:
-        score += 0.3
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token in title:
+            score += 0.6
+        if token in urn:
+            score += 0.5
+        if token in tipo:
+            score += 0.35
+        if token == title:
+            score += 0.3
+        return score
+
+    title_hits = sum(1 for token in tokens if token in title)
+    urn_hits = sum(1 for token in tokens if token in urn)
+    tipo_hits = sum(1 for token in tokens if token in tipo)
+    if not (title_hits or urn_hits or tipo_hits):
+        return 0.0
+
+    if title_hits:
+        score += 0.6 * (title_hits / len(tokens))
+    if urn_hits:
+        score += 0.5 * (urn_hits / len(tokens))
+    if tipo_hits:
+        score += 0.35 * (tipo_hits / len(tokens))
     return score
 
 
-def _fts_query(query: str) -> Optional[str]:
-    """Build an FTS5 MATCH expression (token/prefix based, body column only)."""
-    tokens = [t for t in _FTS_TOKEN_RE.split(query.lower()) if len(t) >= 2]
+def _fts_group_expr(tokens: List[str]) -> Optional[str]:
     if not tokens:
         return None
     if len(tokens) == 1:
@@ -115,6 +212,21 @@ def _fts_query(query: str) -> Optional[str]:
     clauses = [f'body : "{token}"' for token in tokens[:-1]]
     clauses.append(f'body : "{tokens[-1]}"*')
     return " AND ".join(clauses)
+
+
+def _fts_query(query: str) -> Optional[str]:
+    """Build an FTS5 MATCH expression (token/prefix based, body column only)."""
+    groups = [_query_tokens(part) for part in _OR_SPLIT_RE.split(query)]
+    groups = [g for g in groups if g]
+    if not groups:
+        return None
+
+    exprs = [expr for g in groups if (expr := _fts_group_expr(g))]
+    if not exprs:
+        return None
+    if len(exprs) == 1:
+        return exprs[0]
+    return " OR ".join(f"({expr})" for expr in exprs)
 
 
 class SearchCatalog:
@@ -268,6 +380,7 @@ class FTSDatabase:
         self._processed_dir = processed_dir
         self._db_path = processed_dir / SEARCH_DB_FILE
         self._lock = threading.Lock()
+        self._read_conn: Optional[sqlite3.Connection] = None
 
     @property
     def db_path(self) -> Path:
@@ -286,6 +399,13 @@ class FTSDatabase:
         conn.execute("PRAGMA mmap_size=268435456")  # 256 MiB
         conn.execute("PRAGMA cache_size=-8000")  # ~8 MiB page cache
         return conn
+
+    def _read_connect(self) -> sqlite3.Connection:
+        """Persistent read connection for hot search path."""
+        if self._read_conn is None:
+            self._read_conn = self._connect()
+            self._read_conn.execute("PRAGMA cache_size=-32000")  # ~32 MiB page cache
+        return self._read_conn
 
     def initialize(self) -> None:
         with self._lock:
@@ -453,13 +573,11 @@ class FTSDatabase:
         params.append(max(limit * 4, limit))
 
         with self._lock:
-            conn = self._connect()
+            conn = self._read_connect()
             try:
                 rows = conn.execute("\n".join(sql), params).fetchall()
             except sqlite3.OperationalError:
                 return []
-            finally:
-                conn.close()
 
         results = []
         for row in rows:
@@ -518,36 +636,60 @@ class SearchEngine:
         collection_slug = self._resolve_collection_slug(collection)
         merged: Dict[str, Dict[str, Any]] = {}
 
-        t0 = time.perf_counter()
-        for record in self.catalog.iter_acts(
-            collection=collection_slug or collection,
-            vigente_only=vigente_only,
-            after_date=after_date,
-        ):
-            score = _score_metadata_match(query_lower, record)
-            if score <= 0:
-                continue
-            merged[record.urn] = {
-                "file_path": record.file_path,
-                "urn": record.urn,
-                "titolo": record.titolo,
-                "tipo": record.tipo,
-                "emettitore": record.emettitore,
-                "year": record.year,
-                "numero": record.numero,
-                "data": record.data_emanazione,
-                "vigente": record.vigente,
-                "collection": record.collection_name,
-                "score": round(score, 3),
-                "snippet": "",
-            }
-        metadata_hits = len(merged)
-        metadata_ms = (time.perf_counter() - t0) * 1000
+        fts_index_available = self.fts.exists()
+        use_fts = _should_use_fts(query_lower, fts_available=fts_index_available)
+        metadata_hits = 0
+        metadata_ms = 0.0
+
+        if _is_urn_query(query_lower):
+            exact = self.catalog.get_by_urn(query_lower)
+            if exact is not None:
+                merged[exact.urn] = {
+                    "file_path": exact.file_path,
+                    "urn": exact.urn,
+                    "titolo": exact.titolo,
+                    "tipo": exact.tipo,
+                    "emettitore": exact.emettitore,
+                    "year": exact.year,
+                    "numero": exact.numero,
+                    "data": exact.data_emanazione,
+                    "vigente": exact.vigente,
+                    "collection": exact.collection_name,
+                    "score": 1.0,
+                    "snippet": exact.titolo[:300] if exact.titolo else "",
+                }
+
+        if _should_scan_metadata(query_lower, fts_available=fts_index_available):
+            t0 = time.perf_counter()
+            for record in self.catalog.iter_acts(
+                collection=collection_slug or collection,
+                vigente_only=vigente_only,
+                after_date=after_date,
+            ):
+                score = _score_metadata_match(query_lower, record)
+                if score <= 0:
+                    continue
+                merged[record.urn] = {
+                    "file_path": record.file_path,
+                    "urn": record.urn,
+                    "titolo": record.titolo,
+                    "tipo": record.tipo,
+                    "emettitore": record.emettitore,
+                    "year": record.year,
+                    "numero": record.numero,
+                    "data": record.data_emanazione,
+                    "vigente": record.vigente,
+                    "collection": record.collection_name,
+                    "score": round(score, 3),
+                    "snippet": "",
+                }
+            metadata_hits = len(merged)
+            metadata_ms = (time.perf_counter() - t0) * 1000
 
         fts_ms = 0.0
         t0 = time.perf_counter()
         fts_results: List[Dict[str, Any]] = []
-        if self.fts.exists():
+        if use_fts:
             fts_results = self.fts.search(
                 query,
                 limit=limit,
@@ -588,7 +730,8 @@ class SearchEngine:
             if item.get("snippet"):
                 continue
             titolo = (item.get("titolo") or "").lower()
-            if query_lower in titolo:
+            title_tokens = _query_tokens(query_lower)
+            if title_tokens and any(token in titolo for token in title_tokens):
                 item["snippet"] = (item.get("titolo") or "")[:300]
                 continue
             path = Path(item["file_path"])
@@ -601,19 +744,29 @@ class SearchEngine:
 
         snippet_ms = (time.perf_counter() - t0) * 1000
         total_ms = (time.perf_counter() - t_total) * 1000
-        LOG.info(
-            "search query=%r collection=%s metadata_hits=%s fts_hits=%s returned=%s "
-            "metadata_ms=%.1f fts_ms=%.1f snippet_ms=%.1f total_ms=%.1f",
-            query,
-            collection_slug or collection,
-            metadata_hits,
-            fts_hits,
-            len(top),
-            metadata_ms,
-            fts_ms,
-            snippet_ms,
-            total_ms,
-        )
+        stats = {
+            "query": query,
+            "collection": collection_slug or collection,
+            "metadata_hits": metadata_hits,
+            "fts_hits": fts_hits,
+            "returned": len(top),
+            "metadata_ms": round(metadata_ms, 1),
+            "fts_ms": round(fts_ms, 1),
+            "snippet_ms": round(snippet_ms, 1),
+            "total_ms": round(total_ms, 1),
+            "top_hits": [
+                {
+                    "titolo": (item.get("titolo") or "")[:80],
+                    "score": item.get("score"),
+                    "collection": item.get("collection"),
+                }
+                for item in top[:3]
+            ],
+        }
+        with _search_stats_lock:
+            _last_search_stats.clear()
+            _last_search_stats.update(stats)
+        _log_search(stats)
         return top
 
     def get_file_by_urn(self, urn: str) -> Optional[Dict[str, Any]]:
@@ -633,6 +786,31 @@ class SearchEngine:
 @lru_cache(maxsize=1)
 def get_search_engine(processed_dir: str = str(PROCESSED_DIR)) -> SearchEngine:
     return SearchEngine(Path(processed_dir))
+
+
+def get_last_search_stats() -> Dict[str, Any]:
+    """Return timing/result breakdown from the most recent SearchEngine.search call."""
+    with _search_stats_lock:
+        return dict(_last_search_stats)
+
+
+def warmup_search_index(processed_dir: Path = PROCESSED_DIR) -> Dict[str, Any]:
+    """Eager-load catalog + FTS so the first MCP search is not paying cold-start cost."""
+    engine = get_search_engine(str(processed_dir))
+    t0 = time.perf_counter()
+    engine.catalog.ensure_loaded()
+    catalog_ms = (time.perf_counter() - t0) * 1000
+    fts_ms = 0.0
+    if engine.fts.exists():
+        t1 = time.perf_counter()
+        engine.fts.search("legge", limit=1)
+        fts_ms = (time.perf_counter() - t1) * 1000
+    return {
+        "acts": engine.catalog.act_count,
+        "catalog_ms": round(catalog_ms, 1),
+        "fts_ms": round(fts_ms, 1),
+        "fts_available": engine.fts.exists(),
+    }
 
 
 def load_manifest(processed_dir: Path = PROCESSED_DIR) -> Dict[str, Any]:

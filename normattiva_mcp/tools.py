@@ -9,7 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl
 
 from normattiva_mcp.auth import StaticTokenVerifier
-from normattiva_mcp.observability import log_tool_call
+from normattiva_mcp.observability import log_http_request, log_tool_call
 from rag.filesystem_search import (
     get_file_by_urn,
     list_ingested_collections,
@@ -48,10 +48,22 @@ def get_tools_server(
     )
 
     @mcp.custom_route("/health", methods=["GET"])
-    async def health_check(request):  # noqa: ARG001
+    async def health_check(request):
+        import time
+
         from starlette.responses import JSONResponse
 
-        return JSONResponse({"status": "ok", "service": "normattiva-mcp"})
+        t0 = time.perf_counter()
+        response = JSONResponse({"status": "ok", "service": "normattiva-mcp"})
+        client = request.client.host if request.client else None
+        log_http_request(
+            method=request.method,
+            path=request.url.path,
+            status=response.status_code,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            client=client,
+        )
+        return response
 
     @mcp.tool()
     @log_tool_call

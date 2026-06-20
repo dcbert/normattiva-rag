@@ -8,6 +8,7 @@ from rag.search_index import (
     PROCESSED_DIR,
     get_search_engine,
     load_manifest,
+    warmup_search_index,
 )
 
 

@@ -9,13 +9,12 @@ Remote HTTP for Grok / other MCP clients:
 
 import argparse
 import os
-import sys
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from .observability import log_startup, setup_logging
+from .observability import log_server_ready, log_startup, log_warmup, setup_logging
 from .tools import get_tools_server
 
 
@@ -61,6 +60,13 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging()
     log_startup(processed_dir)
 
+    from pathlib import Path
+
+    from rag.filesystem_search import warmup_search_index
+
+    warmup = warmup_search_index(Path(processed_dir))
+    log_warmup(warmup)
+
     mcp = get_tools_server(
         host=args.host,
         port=args.port,
@@ -68,25 +74,13 @@ def main(argv: list[str] | None = None) -> None:
         public_url=args.public_url,
     )
 
-    if args.transport == "stdio":
-        print("Starting Normattiva RAG MCP Server (stdio)...", file=sys.stderr)
-        print(
-            "Tools: search_laws, get_law_by_urn, get_article, "
-            "list_collections, list_laws_in_collection, find_amendments, get_status",
-            file=sys.stderr,
-        )
-    else:
-        base = (args.public_url or f"http://{args.host}:{args.port}").rstrip("/")
-        print(f"Starting Normattiva RAG MCP Server ({args.transport})...", file=sys.stderr)
-        print(f"Endpoint: {base}/mcp", file=sys.stderr)
-        if api_token:
-            print("Auth: Bearer token required (MCP_API_TOKEN)", file=sys.stderr)
-        else:
-            print("Auth: none (open endpoint)", file=sys.stderr)
-        grok_cmd = f"grok mcp add --transport http normattiva {base}/mcp"
-        if api_token:
-            grok_cmd += ' --header "Authorization: Bearer <MCP_API_TOKEN>"'
-        print(f"Grok config example:\n  {grok_cmd}", file=sys.stderr)
+    log_server_ready(
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        public_url=args.public_url,
+        auth_enabled=bool(api_token),
+    )
 
     mcp.run(transport=args.transport)
 
