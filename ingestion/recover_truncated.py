@@ -61,20 +61,31 @@ def recover_collection(
     collection_dir = PROCESSED_DIR / slug
     collection_dir.mkdir(parents=True, exist_ok=True)
 
+    from .truncated_fallback import ZIP_XML_TRUNCATION_BYTES
+    from .truncated_recovery import truncated_act_from_zip_member
+
     pending = []
     scanned = 0
     no_ids = 0
     print(f"Scanning {zip_path} for 1MB-truncated XML...")
-    for member_name, raw_xml in client.iter_akn_xml_members(zip_path):
-        if limit is not None and scanned >= limit:
-            break
-        scanned += 1
-        act = truncated_act_from_member(member_name, raw_xml, zip_path=zip_path)
-        if act is None:
-            if len(raw_xml) == 1_048_576:
+    with client.open_akn_zip(zip_path) as (zip_file, members):
+        if limit is not None:
+            members = members[:limit]
+        for member_name in members:
+            scanned += 1
+            info = zip_file.getinfo(member_name)
+            if info.file_size != ZIP_XML_TRUNCATION_BYTES:
+                continue
+            act = truncated_act_from_zip_member(
+                member_name,
+                zip_path=zip_path,
+                file_size=info.file_size,
+                zip_file=zip_file,
+            )
+            if act is None:
                 no_ids += 1
-            continue
-        pending.append(act)
+                continue
+            pending.append(act)
 
     print(
         f"Found {len(pending):,} recoverable truncated acts "
@@ -85,11 +96,11 @@ def recover_collection(
 
     printed_errors = 0
 
-    def on_error(msg: str) -> None:
+    def on_error(member_name: str, msg: str) -> None:
         nonlocal printed_errors
-        _log_ingestion_error(collection_id, collection_id, msg)
+        _log_ingestion_error(collection_id, member_name, msg)
         if printed_errors < 5:
-            print(f"  error: {msg}")
+            print(f"  error: {member_name}: {msg}")
             printed_errors += 1
 
     result = recover_truncated_acts(

@@ -21,10 +21,12 @@ from .akn_parser import convert_to_markdown_with_frontmatter, parse_akn_bytes
 from .collections import merge_collections_by_name
 from .normattiva_client import NormattivaClient
 from .truncated_fallback import extract_act_identifiers
+from .truncated_fallback import ZIP_XML_TRUNCATION_BYTES
 from .truncated_recovery import (
     RecoveryResult,
     recover_truncated_acts,
     truncated_act_from_member,
+    truncated_act_from_zip_member,
 )
 from .paths import (
     act_output_path,
@@ -36,12 +38,14 @@ from .paths import (
 )
 from .progress import (
     act_bar,
+    emit,
     format_count,
     format_duration,
     log_done,
     log_info,
     log_stage,
     log_warn,
+    set_nested_progress,
     task_bar,
     timed_stage,
     update_act_stats,
@@ -54,6 +58,8 @@ ERRORS_LOG = DATA_DIR / "ingestion_errors.jsonl"
 MANIFEST_FILE = "manifest.json"
 INDEX_FILE = "index.json"
 STAGE_COUNT = 5
+# Skipped by default on --all: ~91k acts, almost all 1MB-truncated (slow API recovery).
+DEFAULT_ALL_EXCLUDED = ("Regi decreti",)
 
 
 def _utc_now() -> str:
@@ -275,6 +281,8 @@ def run_collection_ingestion(
     skip_existing: bool = True,
     update: bool = False,
     client: Optional[NormattivaClient] = None,
+    nested_progress: bool = False,
+    progress_position: Optional[int] = 1,
 ) -> Path:
     """Download a collection, parse AKN, and save as Markdown files."""
     client = client or NormattivaClient()
@@ -283,14 +291,14 @@ def run_collection_ingestion(
     slug = collection_slug(collection_id)
     collection_dir = PROCESSED_DIR / slug
 
-    print(f"\n{'=' * 72}")
-    print(f"Collection: {collection_id}")
-    print(f"  Slug:     {slug}")
-    print(f"  Tipo:     {tipo}  |  Output: {collection_dir}")
-    print(f"  Mode:     {'skip existing files' if skip_existing else 're-process all files'}")
+    emit(f"\n{'=' * 72}")
+    emit(f"Collection: {collection_id}")
+    emit(f"  Slug:     {slug}")
+    emit(f"  Tipo:     {tipo}  |  Output: {collection_dir}")
+    emit(f"  Mode:     {'skip existing files' if skip_existing else 're-process all files'}")
     if limit:
-        print(f"  Limit:    first {format_count(limit)} acts only (test run)")
-    print(f"{'=' * 72}")
+        emit(f"  Limit:    first {format_count(limit)} acts only (test run)")
+    emit(f"{'=' * 72}")
 
     with timed_stage(1, STAGE_COUNT, "Resolve collection ZIP") as zip_t0:
         zip_path = client.download_collection(
@@ -315,7 +323,10 @@ def run_collection_ingestion(
     errors: List[Dict] = []
     console_budget: Dict[str, int] = {"printed": 0}
     pending_truncated = []
+    truncated_count = 0
     total_in_zip = 0
+    bar_position = progress_position if nested_progress else None
+    bar_leave = not nested_progress
 
     with timed_stage(2, STAGE_COUNT, "Parse AKN XML and write Markdown") as parse_t0:
         with client.open_akn_zip(zip_path) as (zip_file, xml_members):
@@ -332,8 +343,14 @@ def run_collection_ingestion(
                 xml_members = xml_members[:limit]
                 log_info(f"Processing first {format_count(limit)} acts only", indent=1)
 
-            with act_bar(xml_members, desc="Acts", total=acts_target) as bar:
-                for member_name in bar:
+            with act_bar(
+                xml_members,
+                desc="Acts",
+                total=acts_target,
+                position=bar_position,
+                leave=bar_leave,
+            ) as bar:
+                for act_idx, member_name in enumerate(bar, start=1):
                     source_label = f"{zip_path.name}:{member_name}"
                     try:
                         if skip_existing:
@@ -343,14 +360,53 @@ def run_collection_ingestion(
                             if cached_entry is not None:
                                 skipped_count += 1
                                 index_entries.append(cached_entry)
+                                if act_idx % 500 == 0 or act_idx == acts_target:
+                                    update_act_stats(
+                                        bar,
+                                        new=processed_count,
+                                        skipped=skipped_count,
+                                        errors=error_count,
+                                        truncated=truncated_count,
+                                    )
+                                continue
+
+                        member_info = zip_file.getinfo(member_name)
+                        if member_info.file_size == ZIP_XML_TRUNCATION_BYTES:
+                            truncated = truncated_act_from_zip_member(
+                                member_name,
+                                zip_path=zip_path,
+                                file_size=member_info.file_size,
+                                zip_file=zip_file,
+                            )
+                            if truncated:
+                                pending_truncated.append(truncated)
+                                truncated_count += 1
+                                if act_idx % 500 == 0 or act_idx == acts_target:
+                                    update_act_stats(
+                                        bar,
+                                        new=processed_count,
+                                        skipped=skipped_count,
+                                        errors=error_count,
+                                        truncated=truncated_count,
+                                    )
+                                continue
+                            error_count += 1
+                            _emit_error(
+                                collection_id,
+                                source_label,
+                                "1MB-truncated XML without recoverable identifiers",
+                                errors=errors,
+                                console_budget=console_budget,
+                            )
+                            if act_idx % 500 == 0 or act_idx == acts_target:
                                 update_act_stats(
                                     bar,
                                     new=processed_count,
                                     skipped=skipped_count,
                                     errors=error_count,
-                                    truncated=len(pending_truncated),
+                                    truncated=truncated_count,
                                 )
-                                continue
+                            continue
 
                         raw_xml = zip_file.read(member_name)
                         parsed = parse_akn_bytes(raw_xml, source_label)
@@ -360,13 +416,15 @@ def run_collection_ingestion(
                             )
                             if truncated:
                                 pending_truncated.append(truncated)
-                                update_act_stats(
-                                    bar,
-                                    new=processed_count,
-                                    skipped=skipped_count,
-                                    errors=error_count,
-                                    truncated=len(pending_truncated),
-                                )
+                                truncated_count += 1
+                                if act_idx % 500 == 0 or act_idx == acts_target:
+                                    update_act_stats(
+                                        bar,
+                                        new=processed_count,
+                                        skipped=skipped_count,
+                                        errors=error_count,
+                                        truncated=truncated_count,
+                                    )
                                 continue
                             error_count += 1
                             msg = parsed["error"]
@@ -377,13 +435,14 @@ def run_collection_ingestion(
                                 errors=errors,
                                 console_budget=console_budget,
                             )
-                            update_act_stats(
-                                bar,
-                                new=processed_count,
-                                skipped=skipped_count,
-                                errors=error_count,
-                                truncated=len(pending_truncated),
-                            )
+                            if act_idx % 500 == 0 or act_idx == acts_target:
+                                update_act_stats(
+                                    bar,
+                                    new=processed_count,
+                                    skipped=skipped_count,
+                                    errors=error_count,
+                                    truncated=truncated_count,
+                                )
                             continue
 
                         md_path = unique_path(act_output_path(collection_dir, parsed))
@@ -394,13 +453,14 @@ def run_collection_ingestion(
                             index_entries.append(entry)
                             if parsed.get("codice_redazionale"):
                                 existing_by_codice[parsed["codice_redazionale"]] = entry
-                            update_act_stats(
-                                bar,
-                                new=processed_count,
-                                skipped=skipped_count,
-                                errors=error_count,
-                                truncated=len(pending_truncated),
-                            )
+                            if act_idx % 500 == 0 or act_idx == acts_target:
+                                update_act_stats(
+                                    bar,
+                                    new=processed_count,
+                                    skipped=skipped_count,
+                                    errors=error_count,
+                                    truncated=truncated_count,
+                                )
                             continue
 
                         md_content = convert_to_markdown_with_frontmatter(
@@ -431,19 +491,31 @@ def run_collection_ingestion(
                             console_budget=console_budget,
                         )
 
-                    update_act_stats(
-                        bar,
-                        new=processed_count,
-                        skipped=skipped_count,
-                        errors=error_count,
-                        truncated=len(pending_truncated),
-                    )
+                    if act_idx % 50 == 0 or act_idx == acts_target:
+                        update_act_stats(
+                            bar,
+                            new=processed_count,
+                            skipped=skipped_count,
+                            errors=error_count,
+                            truncated=truncated_count,
+                        )
 
         log_done(
             f"{format_count(processed_count)} new, {format_count(skipped_count)} skipped, "
-            f"{format_count(len(pending_truncated))} truncated, {format_count(error_count)} errors",
+            f"{format_count(truncated_count)} truncated, {format_count(error_count)} errors",
             time.perf_counter() - parse_t0,
         )
+        if truncated_count:
+            log_info(
+                "Truncated acts queued for API recovery (identifiers only, no 1MB payloads in memory)",
+                indent=1,
+            )
+            if truncated_count >= 1000:
+                log_warn(
+                    f"Stage 3 will call the Normattiva API for {format_count(truncated_count)} acts — "
+                    "this may take hours; responses are cached under data/cache/atto_detail/",
+                    indent=1,
+                )
 
     recovery: RecoveryResult | None = None
     with timed_stage(3, STAGE_COUNT, "Recover truncated acts via Normattiva API") as recovery_t0:
@@ -454,9 +526,13 @@ def run_collection_ingestion(
             )
             log_info("Fetching full text from API (cached under data/cache/atto_detail/)", indent=1)
 
-            def on_recovery_error(msg: str) -> None:
+            def on_recovery_error(member_name: str, msg: str) -> None:
                 _emit_error(
-                    collection_id, collection_id, msg, errors=errors, console_budget=console_budget
+                    collection_id,
+                    member_name,
+                    msg,
+                    errors=errors,
+                    console_budget=console_budget,
                 )
 
             recovery = recover_truncated_acts(
@@ -467,6 +543,7 @@ def run_collection_ingestion(
                 skip_existing=skip_existing,
                 on_error=on_recovery_error,
                 show_progress=True,
+                progress_position=bar_position,
             )
             processed_count += recovery.processed
             skipped_count += recovery.skipped
@@ -516,18 +593,20 @@ def run_collection_ingestion(
 
     api_recovered = (recovery.processed + recovery.skipped) if recovery else 0
     total_elapsed = time.perf_counter() - run_started
-    print(f"\n{'─' * 72}")
-    print(f"✓ {collection_id} complete in {format_duration(total_elapsed)}")
-    print(f"  New markdown:     {format_count(processed_count)}")
-    print(f"  Skipped existing: {format_count(skipped_count)}")
+    emit(f"\n{'─' * 72}")
+    emit(f"✓ {collection_id} complete in {format_duration(total_elapsed)}")
+    emit(f"  New markdown:     {format_count(processed_count)}")
+    emit(f"  Skipped existing: {format_count(skipped_count)}")
+    if truncated_count:
+        emit(f"  Truncated (API):  {format_count(truncated_count)}")
     if api_recovered:
-        print(f"  API recovered:    {format_count(api_recovered)}")
-    print(f"  Errors:           {format_count(error_count)}")
-    print(f"  Total in index:   {format_count(len(index_entries))}")
-    print(f"  Output:           {collection_dir}")
+        emit(f"  API recovered:    {format_count(api_recovered)}")
+    emit(f"  Errors:           {format_count(error_count)}")
+    emit(f"  Total in index:   {format_count(len(index_entries))}")
+    emit(f"  Output:           {collection_dir}")
     if errors:
-        print(f"  Error log:        {ERRORS_LOG}")
-    print(f"{'─' * 72}")
+        emit(f"  Error log:        {ERRORS_LOG}")
+    emit(f"{'─' * 72}")
     return collection_dir
 
 
@@ -535,6 +614,7 @@ def run_all_collections(
     limit: Optional[int] = None,
     skip_existing: bool = True,
     exclude: Optional[List[str]] = None,
+    include: Optional[List[str]] = None,
     update: bool = False,
 ) -> None:
     """Download and process all predefined Normattiva collections."""
@@ -542,7 +622,10 @@ def run_all_collections(
     client = NormattivaClient()
     raw = client.list_predefined_collections()
     collections = merge_collections_by_name(raw)
-    exclude_set = {name.strip().lower() for name in (exclude or [])}
+    exclude_set = {name.strip().lower() for name in DEFAULT_ALL_EXCLUDED}
+    exclude_set.update(name.strip().lower() for name in (exclude or []))
+    include_set = {name.strip().lower() for name in (include or [])}
+    exclude_set -= include_set
 
     selected = [
         c for c in collections
@@ -550,46 +633,62 @@ def run_all_collections(
     ]
 
     total_expected = sum(c.get("numeroAtti") or 0 for c in selected)
-    print(f"\n{'=' * 72}")
-    print("Normattiva full corpus ingestion")
-    print(f"  Collections:  {format_count(len(selected))}")
-    print(f"  Expected acts: {format_count(total_expected)} (API counts)")
-    print(f"  Output:       {PROCESSED_DIR}")
-    print(f"  Mode:         {'skip existing files' if skip_existing else 're-process all files'}")
+    set_nested_progress(True)
+
+    emit(f"\n{'=' * 72}")
+    emit("Normattiva full corpus ingestion")
+    emit(f"  Collections:  {format_count(len(selected))}")
+    emit(f"  Expected acts: {format_count(total_expected)} (API counts)")
+    emit(f"  Output:       {PROCESSED_DIR}")
+    emit(f"  Mode:         {'skip existing files' if skip_existing else 're-process all files'}")
     if exclude_set:
-        print(f"  Excluded:     {', '.join(sorted(exclude_set))}")
-    print(f"{'=' * 72}")
+        emit(f"  Excluded:     {', '.join(sorted(exclude_set))}")
+    emit(f"{'=' * 72}")
 
     failures: List[str] = []
-    with task_bar(selected, desc="Collections", unit="collection", leave=True) as bar:
-        for collection in bar:
-            name = collection["nomeCollezione"]
-            tipo = collection["formatoCollezione"]
-            expected = collection.get("numeroAtti") or 0
-            bar.set_postfix_str(f"{name[:40]} (~{format_count(expected)})", refresh=True)
-            try:
-                run_collection_ingestion(
-                    name,
-                    tipo=tipo,
-                    limit=limit,
-                    skip_existing=skip_existing,
-                    update=update,
-                    client=client,
-                )
-            except Exception as e:
-                print(f"\n✗ Failed collection {name}: {e}")
-                failures.append(name)
+    try:
+        with task_bar(
+            selected,
+            desc="Collections",
+            unit="collection",
+            leave=True,
+            position=0,
+        ) as bar:
+            for collection in bar:
+                name = collection["nomeCollezione"]
+                tipo = collection["formatoCollezione"]
+                expected = collection.get("numeroAtti") or 0
+                bar.set_postfix_str(f"{name[:36]} (~{format_count(expected)})", refresh=True)
+                try:
+                    run_collection_ingestion(
+                        name,
+                        tipo=tipo,
+                        limit=limit,
+                        skip_existing=skip_existing,
+                        update=update,
+                        client=client,
+                        nested_progress=True,
+                        progress_position=1,
+                    )
+                except Exception as e:
+                    emit(f"\n✗ Failed collection {name}: {e}")
+                    failures.append(name)
+    finally:
+        set_nested_progress(False)
 
     total_elapsed = time.perf_counter() - run_started
-    print(f"\n{'=' * 72}")
+    emit(f"\n{'=' * 72}")
     if failures:
-        print(
+        emit(
             f"Completed in {format_duration(total_elapsed)} with "
             f"{format_count(len(failures))} failure(s): {', '.join(failures)}"
         )
     else:
-        print(f"✓ All {format_count(len(selected))} collections ingested in {format_duration(total_elapsed)}")
-    print(f"{'=' * 72}")
+        emit(
+            f"✓ All {format_count(len(selected))} collections ingested in "
+            f"{format_duration(total_elapsed)}"
+        )
+    emit(f"{'=' * 72}")
 
 
 def main():
@@ -598,7 +697,11 @@ def main():
         "--collection",
         help="Collection name (e.g. 'Codici', 'Decreti Legislativi')",
     )
-    parser.add_argument("--all", action="store_true", help="Ingest all 23 predefined collections")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Ingest all predefined collections (Regi decreti excluded by default)",
+    )
     parser.add_argument("--tipo", default=None, choices=["V", "O", "M"],
                         help="Formato richiesta (default: auto per collection, or V)")
     parser.add_argument("--limit", type=int, default=None, help="Process only first N acts per collection")
@@ -613,7 +716,13 @@ def main():
         "--exclude",
         nargs="*",
         default=[],
-        help="Collection names to skip when using --all",
+        help="Additional collection names to skip when using --all",
+    )
+    parser.add_argument(
+        "--include",
+        nargs="*",
+        default=[],
+        help="Re-include default-skipped collections when using --all (e.g. 'Regi decreti')",
     )
     args = parser.parse_args()
 
@@ -622,6 +731,7 @@ def main():
             limit=args.limit,
             skip_existing=not args.no_skip_existing,
             exclude=args.exclude,
+            include=args.include,
             update=args.update,
         )
         return

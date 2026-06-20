@@ -10,6 +10,24 @@ from tqdm import tqdm
 
 
 _BAR = "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]{postfix}"
+_nested_progress = False
+
+
+def set_nested_progress(enabled: bool) -> None:
+    """Route log lines through tqdm.write so nested bars do not overlap."""
+    global _nested_progress
+    _nested_progress = enabled
+
+
+def emit(message: str) -> None:
+    """Print a log line without breaking active tqdm bars."""
+    if _nested_progress:
+        tqdm.write(message)
+    else:
+        print(message)
+
+
+_emit = emit  # backwards-compatible alias
 
 
 def format_duration(seconds: float) -> str:
@@ -31,20 +49,20 @@ def format_count(n: int) -> str:
 
 
 def log_stage(step: int, total: int, message: str) -> None:
-    print(f"\n[{step}/{total}] {message}")
+    emit(f"\n[{step}/{total}] {message}")
 
 
 def log_info(message: str, *, indent: int = 1) -> None:
-    print(f"{'  ' * indent}{message}")
+    emit(f"{'  ' * indent}{message}")
 
 
 def log_done(message: str, elapsed: Optional[float] = None, *, indent: int = 1) -> None:
     suffix = f" ({format_duration(elapsed)})" if elapsed is not None else ""
-    print(f"{'  ' * indent}✓ {message}{suffix}")
+    emit(f"{'  ' * indent}✓ {message}{suffix}")
 
 
 def log_warn(message: str, *, indent: int = 1) -> None:
-    print(f"{'  ' * indent}⚠ {message}")
+    emit(f"{'  ' * indent}⚠ {message}")
 
 
 def act_bar(
@@ -55,6 +73,8 @@ def act_bar(
     unit: str = "act",
     leave: bool = True,
     indent: int = 1,
+    position: Optional[int] = None,
+    mininterval: float = 0.2,
 ):
     prefix = "  " * indent
     return tqdm(
@@ -65,6 +85,8 @@ def act_bar(
         bar_format=_BAR,
         dynamic_ncols=True,
         leave=leave,
+        position=position,
+        mininterval=mininterval,
     )
 
 
@@ -75,6 +97,7 @@ def task_bar(
     unit: str = "item",
     leave: bool = True,
     indent: int = 1,
+    position: Optional[int] = None,
 ):
     prefix = "  " * indent
     return tqdm(
@@ -84,6 +107,7 @@ def task_bar(
         bar_format=_BAR,
         dynamic_ncols=True,
         leave=leave,
+        position=position,
     )
 
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,14 +24,19 @@ from .truncated_fallback import (
     parse_dettaglio_atto,
 )
 
+ZIP_HEADER_PROBE_BYTES = 512_000
+_thread_local = threading.local()
+
 
 @dataclass(frozen=True)
 class TruncatedAct:
+    """Lightweight descriptor for a 1MB-truncated ZIP member (no raw XML stored)."""
+
     member_name: str
-    raw_xml: bytes
     codice_redazionale: str
     data_gu: str
     source_label: str
+    urn_hint: Optional[str] = None
 
 
 @dataclass
@@ -36,8 +44,8 @@ class RecoveryResult:
     processed: int = 0
     skipped: int = 0
     errors: int = 0
-    recovered: List[Tuple[Dict, Path]] = None  # type: ignore[assignment]
-    newly_recovered: List[Tuple[Dict, Path]] = None  # type: ignore[assignment]
+    recovered: List[Tuple[dict, Path]] = None  # type: ignore[assignment]
+    newly_recovered: List[Tuple[dict, Path]] = None  # type: ignore[assignment]
     error_messages: List[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -50,15 +58,80 @@ class RecoveryResult:
 
 
 def worker_count() -> int:
-    raw = os.getenv("TRUNCATED_FALLBACK_WORKERS", "4")
+    raw = os.getenv("TRUNCATED_FALLBACK_WORKERS", "2")
     try:
-        return max(1, min(int(raw), 16))
+        return max(1, min(int(raw), 8))
     except ValueError:
-        return 4
+        return 2
 
 
-def is_truncated_payload(raw: bytes, parsed: Dict) -> bool:
+def recovery_batch_size() -> int:
+    raw = os.getenv("TRUNCATED_RECOVERY_BATCH", "200")
+    try:
+        return max(25, min(int(raw), 1000))
+    except ValueError:
+        return 200
+
+
+def _client() -> NormattivaClient:
+    """Reuse one HTTP session per worker thread."""
+    client = getattr(_thread_local, "client", None)
+    if client is None:
+        client = NormattivaClient()
+        _thread_local.client = client
+    return client
+
+
+def is_truncated_payload(raw: bytes, parsed: dict) -> bool:
     return is_zip_xml_truncated(raw) or is_truncated_parse_error(parsed.get("error"))
+
+
+def _make_truncated_act(
+    member_name: str,
+    *,
+    zip_path: Path,
+    codice_redazionale: str,
+    data_gu: str,
+    urn_hint: Optional[str] = None,
+) -> TruncatedAct:
+    return TruncatedAct(
+        member_name=member_name,
+        codice_redazionale=codice_redazionale,
+        data_gu=data_gu,
+        source_label=f"{zip_path.name}:{member_name}",
+        urn_hint=urn_hint,
+    )
+
+
+def truncated_act_from_zip_member(
+    member_name: str,
+    *,
+    zip_path: Path,
+    file_size: int,
+    zip_file: Optional[zipfile.ZipFile] = None,
+) -> Optional[TruncatedAct]:
+    """Detect a truncated act from ZIP metadata without reading the full 1MB payload."""
+    if file_size != ZIP_XML_TRUNCATION_BYTES:
+        return None
+
+    ids = extract_act_identifiers(member_name)
+    urn_hint: Optional[str] = None
+    if not ids and zip_file is not None:
+        with zip_file.open(member_name) as handle:
+            head = handle.read(ZIP_HEADER_PROBE_BYTES)
+        ids = extract_act_identifiers(member_name, head)
+        urn_hint = extract_urn_from_raw(head) if head else None
+
+    if not ids:
+        return None
+
+    return _make_truncated_act(
+        member_name,
+        zip_path=zip_path,
+        codice_redazionale=ids["codice_redazionale"],
+        data_gu=ids["data_gu"],
+        urn_hint=urn_hint,
+    )
 
 
 def truncated_act_from_member(
@@ -67,6 +140,7 @@ def truncated_act_from_member(
     *,
     zip_path: Path,
 ) -> Optional[TruncatedAct]:
+    """Build a truncated-act descriptor from an already-read ZIP payload."""
     if len(raw_xml) != ZIP_XML_TRUNCATION_BYTES:
         return None
     parsed = parse_akn_bytes(raw_xml, member_name)
@@ -75,12 +149,13 @@ def truncated_act_from_member(
     ids = extract_act_identifiers(member_name, raw_xml)
     if not ids:
         return None
-    return TruncatedAct(
-        member_name=member_name,
-        raw_xml=raw_xml,
+    head = raw_xml[:ZIP_HEADER_PROBE_BYTES]
+    return _make_truncated_act(
+        member_name,
+        zip_path=zip_path,
         codice_redazionale=ids["codice_redazionale"],
         data_gu=ids["data_gu"],
-        source_label=f"{zip_path.name}:{member_name}",
+        urn_hint=extract_urn_from_raw(head),
     )
 
 
@@ -91,18 +166,20 @@ def _recover_one(
     collection_dir: Path,
     tipo: str,
     skip_existing: bool,
-) -> Tuple[str, Optional[Dict], Optional[Path], Optional[str]]:
-    client = NormattivaClient()
+    max_retries: int = 6,
+) -> Tuple[str, Optional[dict], Optional[Path], Optional[str]]:
+    client = _client()
     try:
         atto = client.fetch_dettaglio_atto(
             act.codice_redazionale,
             act.data_gu,
             formato_richiesta=tipo,
+            max_retries=max_retries,
         )
         parsed = parse_dettaglio_atto(
             atto,
             f"{act.source_label}#api",
-            urn=extract_urn_from_raw(act.raw_xml),
+            urn=act.urn_hint,
         )
     except Exception as exc:
         return "error", None, None, f"{act.member_name}: {exc}"
@@ -124,6 +201,62 @@ def _recover_one(
     return "processed", parsed, md_path, None
 
 
+def _recover_batch(
+    batch: List[TruncatedAct],
+    *,
+    collection_id: str,
+    collection_dir: Path,
+    tipo: str,
+    skip_existing: bool,
+    pool_size: int,
+    on_error: Optional[Callable[[str, str], None]],
+    max_retries: int = 6,
+) -> Tuple[RecoveryResult, List[TruncatedAct]]:
+    result = RecoveryResult()
+    failed: List[TruncatedAct] = []
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        futures: Dict = {
+            pool.submit(
+                _recover_one,
+                act,
+                collection_id=collection_id,
+                collection_dir=collection_dir,
+                tipo=tipo,
+                skip_existing=skip_existing,
+                max_retries=max_retries,
+            ): act
+            for act in batch
+        }
+        for future in as_completed(futures):
+            act = futures[future]
+            status, parsed, md_path, err = future.result()
+            if status == "processed" and parsed is not None and md_path is not None:
+                result.processed += 1
+                pair = (parsed, md_path)
+                result.recovered.append(pair)
+                result.newly_recovered.append(pair)
+            elif status == "skipped" and parsed is not None and md_path is not None:
+                result.skipped += 1
+                result.recovered.append((parsed, md_path))
+            else:
+                result.errors += 1
+                failed.append(act)
+                if err:
+                    result.error_messages.append(err)
+                    if on_error:
+                        on_error(act.member_name, err)
+    return result, failed
+
+
+def _merge_recovery(target: RecoveryResult, batch_result: RecoveryResult) -> None:
+    target.processed += batch_result.processed
+    target.skipped += batch_result.skipped
+    target.errors += batch_result.errors
+    target.recovered.extend(batch_result.recovered)
+    target.newly_recovered.extend(batch_result.newly_recovered)
+    target.error_messages.extend(batch_result.error_messages)
+
+
 def recover_truncated_acts(
     acts: List[TruncatedAct],
     *,
@@ -132,8 +265,9 @@ def recover_truncated_acts(
     tipo: str,
     skip_existing: bool = True,
     workers: Optional[int] = None,
-    on_error: Optional[Callable[[str], None]] = None,
+    on_error: Optional[Callable[[str, str], None]] = None,
     show_progress: bool = True,
+    progress_position: Optional[int] = None,
 ) -> RecoveryResult:
     """Recover truncated acts in parallel via Normattiva dettaglio-atto API."""
     result = RecoveryResult()
@@ -141,51 +275,76 @@ def recover_truncated_acts(
         return result
 
     pool_size = workers or worker_count()
-    log_info(f"Using {pool_size} parallel workers", indent=1)
+    batch_size = recovery_batch_size()
+    log_info(f"Using {pool_size} parallel workers (batch size {batch_size:,})", indent=1)
 
-    with ThreadPoolExecutor(max_workers=pool_size) as pool:
-        futures = [
-            pool.submit(
-                _recover_one,
+    bar = (
+        act_bar(
+            desc="API recovery",
+            total=len(acts),
+            leave=progress_position is None,
+            position=progress_position,
+        )
+        if show_progress
+        else None
+    )
+    failed_acts: List[TruncatedAct] = []
+    try:
+        for offset in range(0, len(acts), batch_size):
+            batch = acts[offset : offset + batch_size]
+            batch_result, batch_failed = _recover_batch(
+                batch,
+                collection_id=collection_id,
+                collection_dir=collection_dir,
+                tipo=tipo,
+                skip_existing=skip_existing,
+                pool_size=pool_size,
+                on_error=on_error,
+            )
+            _merge_recovery(result, batch_result)
+            failed_acts.extend(batch_failed)
+            if bar is not None:
+                bar.update(len(batch))
+                update_act_stats(
+                    bar,
+                    new=result.processed,
+                    skipped=result.skipped,
+                    errors=result.errors,
+                )
+    finally:
+        if bar is not None:
+            bar.close()
+
+    if failed_acts:
+        retry_count = len(failed_acts)
+        log_info(
+            f"Retrying {retry_count:,} acts sequentially after transient API errors",
+            indent=1,
+        )
+        result.errors -= retry_count
+        for act in failed_acts:
+            status, parsed, md_path, err = _recover_one(
                 act,
                 collection_id=collection_id,
                 collection_dir=collection_dir,
                 tipo=tipo,
                 skip_existing=skip_existing,
+                max_retries=8,
             )
-            for act in acts
-        ]
-        bar = (
-            act_bar(desc="API recovery", total=len(futures))
-            if show_progress
-            else None
-        )
-        try:
-            for future in as_completed(futures):
-                status, parsed, md_path, err = future.result()
-                if status == "processed" and parsed is not None and md_path is not None:
-                    result.processed += 1
-                    pair = (parsed, md_path)
-                    result.recovered.append(pair)
-                    result.newly_recovered.append(pair)
-                elif status == "skipped" and parsed is not None and md_path is not None:
-                    result.skipped += 1
-                    result.recovered.append((parsed, md_path))
-                else:
-                    result.errors += 1
-                    if err:
-                        result.error_messages.append(err)
-                        if on_error:
-                            on_error(err)
-                if bar is not None:
-                    bar.update(1)
-                    update_act_stats(
-                        bar,
-                        new=result.processed,
-                        skipped=result.skipped,
-                        errors=result.errors,
-                    )
-        finally:
-            if bar is not None:
-                bar.close()
+            if status == "processed" and parsed is not None and md_path is not None:
+                result.processed += 1
+                pair = (parsed, md_path)
+                result.recovered.append(pair)
+                result.newly_recovered.append(pair)
+            elif status == "skipped" and parsed is not None and md_path is not None:
+                result.skipped += 1
+                result.recovered.append((parsed, md_path))
+            else:
+                result.errors += 1
+                if err:
+                    result.error_messages.append(err)
+                    if on_error:
+                        on_error(act.member_name, err)
+            time.sleep(float(os.getenv("NORMATTIVA_API_RETRY_INTERVAL", "0.5")))
+
     return result

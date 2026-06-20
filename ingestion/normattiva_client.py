@@ -5,17 +5,61 @@ Based on the official OpenData endpoints and the excellent work in italia-corpus
 
 import json
 import os
+import random
 import re
+import threading
 import time
 import requests
 from contextlib import contextmanager
 from pathlib import Path
+from requests.adapters import HTTPAdapter
 from typing import Iterator, List, Dict, Optional, Tuple
 import zipfile
 import tempfile
 from tqdm import tqdm
 
 from .paths import collection_slug
+
+
+_api_rate_lock = threading.Lock()
+_last_api_request_at = 0.0
+
+
+def _throttle_api_request() -> None:
+    """Serialize dettaglio-atto calls enough to avoid connection resets under load."""
+    min_interval = float(os.getenv("NORMATTIVA_API_MIN_INTERVAL", "0.25"))
+    global _last_api_request_at
+    with _api_rate_lock:
+        now = time.monotonic()
+        wait = min_interval - (now - _last_api_request_at)
+        if wait > 0:
+            time.sleep(wait)
+        _last_api_request_at = time.monotonic()
+
+
+def _is_retryable_api_error(
+    exc: Exception,
+    response: Optional[requests.Response] = None,
+) -> bool:
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ),
+    ):
+        return True
+    if response is not None and response.status_code in (429, 500, 502, 503, 504):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError) and response is not None:
+        return response.status_code in (429, 500, 502, 503, 504)
+    return False
+
+
+def _retry_backoff_seconds(attempt: int) -> float:
+    base = min(60.0, 2.0 ** attempt)
+    return base + random.uniform(0.0, 1.0)
 
 
 DOWNLOAD_HEADERS = {
@@ -56,6 +100,10 @@ class NormattivaClient:
         self.session.headers.update({
             "User-Agent": "normattiva-rag/0.1 (https://github.com/dcbert/normattiva-rag)"
         })
+        pool_size = max(1, min(int(os.getenv("NORMATTIVA_API_POOL_SIZE", "4")), 8))
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     def list_predefined_collections(self) -> List[Dict]:
         """Get list of predefined collections (the 23 categories)."""
@@ -168,7 +216,7 @@ class NormattivaClient:
         formato_richiesta: str = "V",
         *,
         use_cache: bool = True,
-        max_retries: int = 3,
+        max_retries: int = 6,
     ) -> Dict:
         """Fetch full act HTML via Normattiva API (used when ZIP XML is truncated)."""
         cache_path = self._atto_cache_path(codice_redazionale, data_gu, formato_richiesta)
@@ -183,9 +231,17 @@ class NormattivaClient:
         }
 
         last_error: Optional[Exception] = None
+        last_response: Optional[requests.Response] = None
         for attempt in range(max_retries):
+            _throttle_api_request()
             try:
-                resp = self.session.post(url, json=payload, timeout=60)
+                resp = self.session.post(url, json=payload, timeout=(15, 90))
+                last_response = resp
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    raise requests.exceptions.HTTPError(
+                        f"HTTP {resp.status_code} from dettaglio-atto",
+                        response=resp,
+                    )
                 resp.raise_for_status()
                 body = resp.json()
                 atto = (body.get("data") or {}).get("atto")
@@ -201,10 +257,19 @@ class NormattivaClient:
                 return atto
             except Exception as exc:
                 last_error = exc
-                if attempt + 1 < max_retries:
-                    time.sleep(1.5 * (attempt + 1))
+                if attempt + 1 < max_retries and _is_retryable_api_error(
+                    exc, last_response
+                ):
+                    time.sleep(_retry_backoff_seconds(attempt))
+                    continue
+                break
+
+        detail = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown"
+        if last_response is not None:
+            detail = f"{detail} (HTTP {last_response.status_code})"
         raise RuntimeError(
-            f"API fetch failed for {codice_redazionale} ({data_gu}) after {max_retries} tries"
+            f"API fetch failed for {codice_redazionale} ({data_gu}) "
+            f"after {max_retries} tries: {detail}"
         ) from last_error
 
     def extract_akn_files(self, zip_path: Path, extract_to: Optional[Path] = None) -> List[Path]:
