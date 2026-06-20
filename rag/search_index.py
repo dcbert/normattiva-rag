@@ -801,15 +801,21 @@ def warmup_search_index(processed_dir: Path = PROCESSED_DIR) -> Dict[str, Any]:
     engine.catalog.ensure_loaded()
     catalog_ms = (time.perf_counter() - t0) * 1000
     fts_ms = 0.0
+    fts_error: Optional[str] = None
     if engine.fts.exists():
         t1 = time.perf_counter()
-        engine.fts.search("legge", limit=1)
-        fts_ms = (time.perf_counter() - t1) * 1000
+        try:
+            engine.fts.search("legge", limit=1)
+            fts_ms = (time.perf_counter() - t1) * 1000
+        except sqlite3.OperationalError as exc:
+            fts_error = str(exc)
+            LOG.warning("fts warmup failed: %s", exc)
     return {
         "acts": engine.catalog.act_count,
         "catalog_ms": round(catalog_ms, 1),
         "fts_ms": round(fts_ms, 1),
-        "fts_available": engine.fts.exists(),
+        "fts_available": engine.fts.exists() and fts_error is None,
+        "fts_error": fts_error,
     }
 
 

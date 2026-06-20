@@ -11,7 +11,7 @@ services:
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
-      - ${PROCESSED_DATA_PATH:-../data/processed}:/data/processed:ro
+      - ${PROCESSED_DATA_PATH:-../data/processed}:/data/processed
     ports:
       - "${MCP_PORT:-8000}:8000"
     healthcheck:

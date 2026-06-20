@@ -261,15 +261,16 @@ def log_startup(processed_dir: str) -> None:
 
 def log_warmup(warmup: Dict[str, Any]) -> None:
     """Log eager search-index warmup results."""
-    LOG.info(
-        "warmup %s",
-        _format_kv({
-            "acts": warmup.get("acts", 0),
-            "catalog_ms": warmup.get("catalog_ms", "—"),
-            "fts_ms": warmup.get("fts_ms", "—"),
-            "fts_ready": warmup.get("fts_available", False),
-        }),
-    )
+    fields: Dict[str, Any] = {
+        "acts": warmup.get("acts", 0),
+        "catalog_ms": warmup.get("catalog_ms", "—"),
+        "fts_ms": warmup.get("fts_ms", "—"),
+        "fts_ready": warmup.get("fts_available", False),
+    }
+    fts_error = warmup.get("fts_error")
+    if fts_error:
+        fields["fts_error"] = _truncate(fts_error, 80)
+    LOG.info("warmup %s", _format_kv(fields))
 
 
 def log_server_ready(
