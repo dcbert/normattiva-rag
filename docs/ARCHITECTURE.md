@@ -2,7 +2,7 @@
 
 ## Components
 
-### 1. Ingestion (`ingestion/`)
+### 1. Ingestion (`src/normattiva/ingestion/`)
 
 | Module | Role |
 |--------|------|
@@ -54,13 +54,21 @@ Incremental behaviour:
 - Per-collection `index.json` + global `manifest.json` updated on each run
 - FTS index updated incrementally per collection; full rebuild via `build_search_index`
 
-### 3. Search (`rag/`)
+### 3. Core (`src/normattiva/core/`)
 
 | Module | Role |
 |--------|------|
-| `search_index.py` | `SearchCatalog` (in-memory metadata), `FTSDatabase` (SQLite FTS5), `SearchEngine` |
-| `legal_query.py` | Parse Italian legal references in queries (URN, art., legge N/YYYY, codice redazionale) |
-| `filesystem_search.py` | Thin MCP-facing API over `SearchEngine` |
+| `search/engine.py` | `SearchCatalog`, `FTSDatabase` (schema v3), `SearchEngine`, `search_articles`, `search_v2` |
+| `search/legal_query.py` | Parse Italian legal references in queries |
+| `retrieval/filesystem.py` | MCP-facing facade over `SearchEngine` |
+| `retrieval/law.py` | Article/act retrieval, pagination, consolidated text |
+| `articles/parser.py` | Article parsing with byte offsets (file-first) |
+| `articles/completeness.py` | Completeness validation for retrieved articles |
+| `legal/amendments.py` | Amendment extraction + SQLite lookup |
+| `legal/reference.py` | Resolve natural-language legal references |
+| `legal/related.py` | Related norms from `resources/legal_institutes.json` |
+| `schema.py` | Unified JSON response envelope for MCP tools |
+| `config.py` | `PROCESSED_DIR`, `RAW_DATA_DIR`, `RESOURCES_DIR` |
 
 #### Search architecture (low-RAM VPS design)
 
@@ -69,7 +77,9 @@ Incremental behaviour:
 2. **FTSDatabase** — SQLite FTS5 on disk:
    - `acts` — metadata mirror (URN, collection, file path, vigente)
    - `act_body_fts` — full act body (BM25 ranking)
-   - `act_article_fts` — per-article chunks (for `get_article`)
+   - `act_article_fts` — per-article full text (FTS + `get_article` validation)
+   - `act_articles` — article index with byte offsets
+   - `amendments` — extracted amendment graph
 
 3. **SearchEngine.search()** — merges three signals:
    - URN / legal-reference exact match (from `legal_query.py`)
@@ -80,12 +90,12 @@ Incremental behaviour:
 
 Hot path reads at most `limit` markdown files (snippet fill-in only).
 
-### 4. MCP Server (`normattiva_mcp/`)
+### 4. MCP Server (`src/normattiva/mcp/`)
 
 | File | Role |
 |------|------|
-| `server.py` | Entry point — stdio or HTTP transport |
-| `tools.py` | Tool definitions wired to `rag/filesystem_search` |
+| `server.py` | Entry point — stdio or HTTP transport (`normattiva-mcp` CLI) |
+| `tools.py` | 14 tool definitions wired to `core.retrieval` |
 | `auth.py` | Optional static Bearer token verifier |
 | `observability.py` | Request/tool logging |
 
@@ -101,13 +111,19 @@ Health check at `/health` (no auth required).
 
 | Tool | Backend |
 |------|---------|
-| `search_laws` | `SearchEngine.search()` with legal-query preprocessing |
-| `get_law_by_urn` | `SearchCatalog` O(1) lookup + markdown read |
-| `get_article` | `act_article_fts` → markdown article parse fallback |
+| `search_laws` | `SearchEngine.search_v2()` — acts + articles |
+| `search_articles` | `FTSDatabase.search_articles()` |
+| `get_law_by_urn` | Paginated modes: metadata / summary / articles / full |
+| `get_article` | File-first parser + completeness checks |
+| `list_articles` / `get_articles` | `act_articles` index + batch retrieval |
+| `get_consolidated_article` | Vigente code text + amendment history |
+| `find_amendments` | `amendments` SQLite table |
+| `get_related_norms` | `resources/legal_institutes.json` + amendments |
+| `resolve_legal_reference` | `core.legal.reference` |
+| `get_act_metadata` | Fast metadata without body |
 | `list_collections` | `manifest.json` |
-| `list_laws_in_collection` | `index.json` (metadata only unless `include_body=true`) |
-| `find_amendments` | Placeholder |
-| `get_status` | Manifest + `search.db` stats |
+| `list_laws_in_collection` | `index.json` |
+| `get_status` | Manifest + `search.db` + ingestion warnings |
 
 ### 5. Deployment (`deploy/` + `scripts/`)
 

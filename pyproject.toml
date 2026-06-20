@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "normattiva-rag"
+version = "2.0.0"
+description = "Self-hosted pipeline and MCP server for Italian legislation (Normattiva OpenData)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "requests>=2.31.0",
+    "python-dotenv>=1.0.0",
+    "lxml>=5.0.0",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0.1",
+    "mcp>=1.0.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+normattiva-mcp = "normattiva.mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+normattiva = ["py.typed", "resources/*.json"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-cov>=5.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["normattiva"]
+omit = [
+    "*/ingestion/pipeline.py",
+    "*/ingestion/complete_corpus.py",
+    "*/ingestion/normattiva_client.py",
+    "*/ingestion/recover_truncated.py",
+    "*/ingestion/truncated_recovery.py",
+    "*/ingestion/fetch_missing_act.py",
+    "*/mcp/server.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

@@ -97,8 +97,8 @@ Next steps:
   # Option B — Local Python
   ./scripts/setup.sh local
   source .venv/bin/activate
-  python -m ingestion.pipeline --collection "Codici" --limit 50
-  python -m normattiva_mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
+  python -m normattiva.ingestion.pipeline --collection "Codici" --limit 50
+  python -m normattiva.mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
 
   # Connect Grok (open endpoint, no auth)
   grok mcp add --transport http normattiva http://YOUR_HOST:8000/mcp
@@ -117,7 +117,7 @@ cmd_local() {
   # shellcheck disable=SC1091
   source "$VENV_DIR/bin/activate"
   pip install -q --upgrade pip
-  pip install -q -r "$ROOT/requirements.txt"
+  pip install -q -e "$ROOT"
   info "Python dependencies installed in .venv"
   info "Activate with: source .venv/bin/activate"
 }
@@ -131,7 +131,7 @@ cmd_local_mcp() {
 
   export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
   info "Starting MCP on http://0.0.0.0:8000/mcp (open endpoint)"
-  exec python -m normattiva_mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
+  exec python -m normattiva.mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
 }
 
 cmd_recover_truncated() {
@@ -143,7 +143,7 @@ cmd_recover_truncated() {
   export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
   export DATA_DIR="${DATA_DIR:-$DATA_DIR}"
   info "Recovering 1MB-truncated acts via Normattiva API"
-  exec python -m ingestion.recover_truncated "$@"
+  exec python -m normattiva.ingestion.recover_truncated "$@"
 }
 
 cmd_complete_data() {
@@ -155,7 +155,7 @@ cmd_complete_data() {
   export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
   export DATA_DIR="${DATA_DIR:-$DATA_DIR}"
   info "Building complete corpus in $PROCESSED_DIR"
-  exec python -m ingestion.complete_corpus "$@"
+  exec python -m normattiva.ingestion.complete_corpus "$@"
 }
 
 cmd_build_index() {
@@ -166,7 +166,7 @@ cmd_build_index() {
   source "$VENV_DIR/bin/activate"
   export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
   info "Building FTS search index in $PROCESSED_DIR"
-  exec python -m ingestion.build_search_index "$@"
+  exec python -m normattiva.ingestion.build_search_index "$@"
 }
 
 cmd_ingest() {
@@ -179,7 +179,7 @@ cmd_ingest() {
 
   info "Building pipeline image (if needed)..."
   compose_pipeline build pipeline
-  info "Running: ingestion.pipeline $*"
+  info "Running: normattiva.ingestion.pipeline $*"
   compose_pipeline run --rm pipeline "$@"
 }
 

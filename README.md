@@ -49,7 +49,7 @@ Equivalent via setup:
 ./scripts/setup.sh complete-data [--flags...]
 ```
 
-Python module: `python -m ingestion.complete_corpus --help`
+Python module: `python -m normattiva.ingestion.complete_corpus --help`
 
 ## Setup Script
 
@@ -81,8 +81,8 @@ The AKN parser extracts **consolidated codes** (Codice Civile, CPC, etc.) from `
 
 # Or locally
 source .venv/bin/activate
-python -m ingestion.pipeline --collection "Codici" --no-skip-existing
-python -m ingestion.pipeline --all
+python -m normattiva.ingestion.pipeline --collection "Codici" --no-skip-existing
+python -m normattiva.ingestion.pipeline --all
 ```
 
 Pipeline flags:
@@ -100,17 +100,17 @@ Pipeline flags:
 Maintenance utilities:
 
 ```bash
-python -m ingestion.fetch_missing_act --defaults     # API backfill for ZIP gaps
-python -m ingestion.strip_index_bodies                 # remove bodies from index.json
-python -m ingestion.build_search_index                 # rebuild search.db
-python -m ingestion.recover_truncated --collection DPR # 1MB-truncated XML via API
-python -m ingestion.cleanup_duplicates                 # remove duplicate __N.md files
-python -m ingestion.reorganize                         # migrate flat layout to hierarchical
+python -m normattiva.ingestion.fetch_missing_act --defaults     # API backfill for ZIP gaps
+python -m normattiva.ingestion.strip_index_bodies                 # remove bodies from index.json
+python -m normattiva.ingestion.build_search_index                 # rebuild search.db
+python -m normattiva.ingestion.recover_truncated --collection DPR # 1MB-truncated XML via API
+python -m normattiva.ingestion.cleanup_duplicates                 # remove duplicate __N.md files
+python -m normattiva.ingestion.reorganize                         # migrate flat layout to hierarchical
 ```
 
 ## Search
 
-Search is handled by `rag/search_index.py`:
+Search is handled by `normattiva.core.search.engine`:
 
 - **Metadata catalog** — loaded from `manifest.json` + per-collection `index.json`
 - **FTS5 body index** — `data/processed/search.db` (`act_body_fts`)
@@ -121,8 +121,8 @@ Search is handled by `rag/search_index.py`:
 Rebuild the index after ingestion:
 
 ```bash
-python -m ingestion.build_search_index
-python -m ingestion.build_search_index --collection Codici
+python -m normattiva.ingestion.build_search_index
+python -m normattiva.ingestion.build_search_index --collection Codici
 ```
 
 ## MCP Server
@@ -130,13 +130,13 @@ python -m ingestion.build_search_index --collection Codici
 **Local IDE clients** (Cursor, Claude Desktop) — stdio:
 
 ```bash
-python -m normattiva_mcp.server
+python -m normattiva.mcp.server
 ```
 
 **Remote clients** (Grok over HTTP) — Streamable HTTP:
 
 ```bash
-python -m normattiva_mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
+python -m normattiva.mcp.server --transport streamable-http --host 0.0.0.0 --port 8000
 # or: ./scripts/setup.sh mcp up
 ```
 
@@ -226,22 +226,20 @@ Collection folder names are slugified from API names (`"Decreti Legislativi"` �
 ## Project Structure
 
 ```
-ingestion/          # Download, parse, write Markdown, corpus orchestration
-  complete_corpus.py    # End-to-end complete-data pipeline
-  fetch_missing_act.py  # API backfill for ZIP gaps
-  strip_index_bodies.py # Keep index.json metadata-only
-  validate.py           # Ingestion completeness checks
-rag/                # Search catalog + FTS + legal query parsing
-  search_index.py       # Catalog, FTS, relevance boosting
-  legal_query.py        # Italian legal reference parsing
-  filesystem_search.py  # MCP-facing search API
-normattiva_mcp/     # MCP server (stdio or HTTP)
-deploy/             # Dockerfiles + compose files
-scripts/
-  setup.sh          # Init, ingest, MCP lifecycle
-  complete-data.sh  # One-command corpus build
-tests/              # Parser, search, and legal-query tests
-docs/               # Architecture and getting-started guides
+src/normattiva/           # Installable Python package (pip install -e .)
+  config.py               # PROCESSED_DIR, RAW_DATA_DIR, RESOURCES_DIR
+  core/
+    search/engine.py      # Catalog, FTS5, search_articles, search_v2
+    retrieval/            # Filesystem + law retrieval facades
+    articles/             # Article parser v2 with offsets
+    legal/                # Reference resolution, amendments, related norms
+  ingestion/              # Download, parse, write Markdown, corpus orchestration
+  mcp/                    # MCP server — 14 tools (stdio or HTTP)
+  resources/              # legal_institutes.json
+deploy/                   # Dockerfiles + compose files
+scripts/                  # setup.sh, complete-data.sh
+tests/unit/               # Unit tests (core, ingestion)
+docs/                     # Architecture and getting-started guides
 ```
 
 ## Docker (manual)
@@ -253,7 +251,7 @@ cd deploy
 cp .env.example .env   # or use ./scripts/setup.sh init
 
 docker compose -f docker-compose.pipeline.yml run --rm --entrypoint python pipeline \
-  -m ingestion.complete_corpus
+  -m normattiva.ingestion.complete_corpus
 
 docker compose -f docker-compose.mcp.yml up -d --build
 docker compose -f docker-compose.mcp.yml --profile tls up -d --build

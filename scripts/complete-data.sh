@@ -49,7 +49,7 @@ run_local() {
     # shellcheck disable=SC1091
     source "$VENV_DIR/bin/activate"
     pip install -q --upgrade pip
-    pip install -q -r "$ROOT/requirements.txt"
+    pip install -q -e "$ROOT"
   else
     # shellcheck disable=SC1091
     source "$VENV_DIR/bin/activate"
@@ -60,7 +60,12 @@ run_local() {
   mkdir -p "$DATA_DIR/raw" "$PROCESSED_DIR"
 
   info "PROCESSED_DIR=$PROCESSED_DIR"
-  exec python -m ingestion.complete_corpus "${PY_ARGS[@]}"
+  # macOS bash 3.2 + set -u treats empty "${PY_ARGS[@]}" as unbound
+  if ((${#PY_ARGS[@]} > 0)); then
+    exec python -m normattiva.ingestion.complete_corpus "${PY_ARGS[@]}"
+  else
+    exec python -m normattiva.ingestion.complete_corpus
+  fi
 }
 
 run_docker() {
@@ -81,8 +86,13 @@ EOF
   info "Building pipeline image (if needed)..."
   docker compose -f "$DEPLOY_DIR/docker-compose.pipeline.yml" --env-file "$DEPLOY_DIR/.env" build pipeline
   info "Running complete corpus build in Docker"
-  docker compose -f "$DEPLOY_DIR/docker-compose.pipeline.yml" --env-file "$DEPLOY_DIR/.env" \
-    run --rm --entrypoint python pipeline -m ingestion.complete_corpus "${PY_ARGS[@]}"
+  if ((${#PY_ARGS[@]} > 0)); then
+    docker compose -f "$DEPLOY_DIR/docker-compose.pipeline.yml" --env-file "$DEPLOY_DIR/.env" \
+      run --rm --entrypoint python pipeline -m normattiva.ingestion.complete_corpus "${PY_ARGS[@]}"
+  else
+    docker compose -f "$DEPLOY_DIR/docker-compose.pipeline.yml" --env-file "$DEPLOY_DIR/.env" \
+      run --rm --entrypoint python pipeline -m normattiva.ingestion.complete_corpus
+  fi
 }
 
 require_cmd() {
