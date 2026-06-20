@@ -42,3 +42,8 @@ def search_filesystem(
 def get_file_by_urn(urn: str) -> Optional[Dict[str, Any]]:
     """Find and return a full document by its URN (O(1) index lookup)."""
     return get_search_engine(str(PROCESSED_DIR)).get_file_by_urn(urn)
+
+
+def get_article_by_urn(urn: str, article_num: str) -> Optional[Dict[str, Any]]:
+    """Return one article from an act by URN."""
+    return get_search_engine(str(PROCESSED_DIR)).get_article(urn, article_num)

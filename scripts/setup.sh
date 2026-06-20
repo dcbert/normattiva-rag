@@ -146,6 +146,18 @@ cmd_recover_truncated() {
   exec python -m ingestion.recover_truncated "$@"
 }
 
+cmd_complete_data() {
+  require_cmd python3
+  [[ -d "$VENV_DIR" ]] || die "Run './scripts/setup.sh local' first"
+
+  # shellcheck disable=SC1091
+  source "$VENV_DIR/bin/activate"
+  export PROCESSED_DIR="${PROCESSED_DIR:-$DATA_DIR/processed}"
+  export DATA_DIR="${DATA_DIR:-$DATA_DIR}"
+  info "Building complete corpus in $PROCESSED_DIR"
+  exec python -m ingestion.complete_corpus "$@"
+}
+
 cmd_build_index() {
   require_cmd python3
   [[ -d "$VENV_DIR" ]] || die "Run './scripts/setup.sh local' first"
@@ -227,6 +239,7 @@ Usage:
   $0 local                             Create .venv and install Python deps
   $0 local-mcp                         Run MCP locally (HTTP, port 8000)
   $0 ingest [pipeline args...]         Run ingestion via Docker
+  $0 complete-data [args...]          Full corpus build (ingest + fixups + FTS index)
   $0 build-index [--collection NAME]   Build SQLite FTS search index (run once after ingest)
   $0 recover-truncated --collection X  Recover 1MB-truncated ZIP XML via Normattiva API
   $0 mcp up [--tls]                    Start MCP via Docker
@@ -254,6 +267,7 @@ main() {
     local)     cmd_local ;;
     local-mcp) cmd_local_mcp ;;
     ingest)       cmd_ingest "$@" ;;
+    complete-data)     cmd_complete_data "$@" ;;
     build-index)       cmd_build_index "$@" ;;
     recover-truncated) cmd_recover_truncated "$@" ;;
     mcp)       cmd_mcp "$@" ;;

@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from tqdm import tqdm
 
@@ -24,7 +25,7 @@ def _utc_now() -> str:
 
 def build_search_index(
     *,
-    collection: str | None = None,
+    collection: Optional[str] = None,
     processed_dir: Path = PROCESSED_DIR,
 ) -> int:
     fts = FTSDatabase(processed_dir)

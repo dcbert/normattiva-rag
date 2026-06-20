@@ -22,6 +22,7 @@ from .collections import merge_collections_by_name
 from .normattiva_client import NormattivaClient
 from .truncated_fallback import extract_act_identifiers
 from .truncated_fallback import ZIP_XML_TRUNCATION_BYTES
+from .validate import validation_warning
 from .truncated_recovery import (
     RecoveryResult,
     recover_truncated_acts,
@@ -34,7 +35,7 @@ from .paths import (
     collection_slug,
     emettitore_label,
     tipo_slug,
-    unique_path,
+    resolve_act_path,
 )
 from .progress import (
     act_bar,
@@ -123,13 +124,12 @@ def _index_entry(
     parsed: Dict,
     md_path: Path,
     collection_dir: Path,
-    *,
-    body: Optional[str] = None,
 ) -> Dict:
     urn = parsed.get("urn")
+    titolo = parsed.get("titolo") or ""
     entry = {
         "urn": urn,
-        "titolo": parsed.get("titolo"),
+        "titolo": titolo,
         "tipo": parsed.get("tipo"),
         "tipo_slug": tipo_slug(parsed.get("tipo")),
         "emettitore": emettitore_label(urn),
@@ -140,8 +140,11 @@ def _index_entry(
         "vigente": parsed.get("vigente", True),
         "file": _relative(md_path, collection_dir),
     }
-    if body is not None:
-        entry["body"] = body
+    titolo_lower = titolo.lower()
+    if "codice civile" in titolo_lower:
+        entry["aliases"] = ["codice civile", "c.c.", "cc"]
+    elif "codice di procedura civile" in titolo_lower:
+        entry["aliases"] = ["codice di procedura civile", "c.p.c.", "cpc"]
     return entry
 
 
@@ -445,7 +448,19 @@ def run_collection_ingestion(
                                 )
                             continue
 
-                        md_path = unique_path(act_output_path(collection_dir, parsed))
+                        incomplete = validation_warning(parsed, raw_xml_size=len(raw_xml))
+                        if incomplete:
+                            _log_ingestion_error(
+                                collection_id,
+                                source_label,
+                                incomplete,
+                                errors=errors,
+                            )
+
+                        md_path = resolve_act_path(
+                            act_output_path(collection_dir, parsed),
+                            overwrite=not skip_existing,
+                        )
 
                         if skip_existing and md_path.exists():
                             skipped_count += 1
@@ -470,12 +485,7 @@ def run_collection_ingestion(
                             formato_richiesta=tipo,
                         )
                         processed_count += 1
-                        entry = _index_entry(
-                            parsed,
-                            md_path,
-                            collection_dir,
-                            body=_markdown_body(md_content),
-                        )
+                        entry = _index_entry(parsed, md_path, collection_dir)
                         index_entries.append(entry)
                         changed_entries.append(entry)
                         if parsed.get("codice_redazionale"):
@@ -552,14 +562,7 @@ def run_collection_ingestion(
                 index_entries.append(_index_entry(parsed, md_path, collection_dir))
             for parsed, md_path in recovery.newly_recovered:
                 if md_path.exists():
-                    changed_entries.append(
-                        _index_entry(
-                            parsed,
-                            md_path,
-                            collection_dir,
-                            body=_markdown_body(md_path.read_text(encoding="utf-8")),
-                        )
-                    )
+                    changed_entries.append(_index_entry(parsed, md_path, collection_dir))
             log_done(
                 f"{format_count(recovery.processed)} new, {format_count(recovery.skipped)} skipped, "
                 f"{format_count(recovery.errors)} errors",

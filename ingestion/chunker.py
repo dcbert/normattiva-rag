@@ -1,10 +1,66 @@
-"""Chunking logic for legal documents.
+"""Chunking logic for legal documents."""
 
-v1: Simple article-aware chunking from body text + metadata.
-Later versions will do proper hierarchical AKN parsing.
-"""
-from typing import List, Dict
+from __future__ import annotations
+
 import re
+from typing import Dict, List, Optional, Tuple
+
+
+ARTICLE_HEADING_RE = re.compile(
+    r"^(Art(?:icolo)?\.?\s*\d+(?:\s*[-–]\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|\d+))*)"
+    r"(?:\s*[-–]\s*(\d+))?\s*\.?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+ARTICLE_SPLIT_RE = re.compile(
+    r"(\*{0,2}Art(?:icolo)?\.?\s*\d+(?:\s*[-–]\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|\d+))*\*{0,2})",
+    re.IGNORECASE,
+)
+
+
+def normalize_article_num(raw: str) -> str:
+    return re.sub(r"\s+", "", (raw or "").lower().replace("–", "-"))
+
+
+def parse_articles_from_text(text: str) -> List[Dict[str, str]]:
+    """Split plain legal text into article dicts (`num`, `heading`, `text`)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    parts = ARTICLE_SPLIT_RE.split(text)
+    articles: List[Dict[str, str]] = []
+    idx = 0
+    while idx < len(parts):
+        part = parts[idx].strip()
+        if part and ARTICLE_SPLIT_RE.fullmatch(part):
+            num = part.rstrip(".")
+            body = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
+            if num or body:
+                articles.append({"num": num, "heading": "", "text": body})
+            idx += 2
+            continue
+        idx += 1
+
+    if articles:
+        return articles
+
+    match = ARTICLE_HEADING_RE.match(text)
+    if match:
+        return [{"num": match.group(0).strip().rstrip("."), "heading": "", "text": text[match.end():].strip()}]
+
+    return []
+
+
+def extract_article_from_body(body: str, article_num: str) -> Optional[Tuple[str, str]]:
+    """Return (normalized_num, article_text) for a markdown/plain body."""
+    target = normalize_article_num(article_num)
+    chunks = parse_articles_from_text(body)
+    for art in chunks:
+        num = normalize_article_num(art.get("num", ""))
+        if num == target or num.endswith(target) or target in num:
+            return art.get("num", ""), art.get("text", "")
+    return None
 
 
 def chunk_by_article(parsed_act: Dict) -> List[Dict]:
@@ -20,13 +76,8 @@ def chunk_by_article(parsed_act: Dict) -> List[Dict]:
 
     chunks = []
 
-    # Very simple regex-based article splitter (improvable)
-    article_pattern = re.compile(
-        r'(Art(?:icolo)?\.?\s*\d+[\-\.\s]*[a-zA-Z]?(?:\s*[-–]\s*\d+)?)', 
-        re.IGNORECASE
-    )
-
-    parts = article_pattern.split(body)
+    parts = ARTICLE_SPLIT_RE.split(body)
+    article_pattern = ARTICLE_SPLIT_RE
 
     current_article = " preamble or general provisions"
     current_text = ""

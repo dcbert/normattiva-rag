@@ -23,6 +23,9 @@ from typing import Any, Dict, Iterable, List, Optional
 import yaml
 from tqdm import tqdm
 
+from ingestion.chunker import extract_article_from_body, parse_articles_from_text
+from rag.legal_query import LegalQueryHints, abrogated_collection_slug, codici_collection_slug, parse_legal_query
+
 
 PROCESSED_DIR = Path(os.getenv("PROCESSED_DIR", "./data/processed"))
 MANIFEST_FILE = "manifest.json"
@@ -86,7 +89,7 @@ def _log_search(stats: Dict[str, Any]) -> None:
     LOG.info("search %s", _format_search_kv(fields))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ActRecord:
     urn: str
     titolo: str
@@ -95,6 +98,7 @@ class ActRecord:
     numero: Optional[str]
     data_emanazione: Optional[str]
     year: Optional[str]
+    codice_redazionale: Optional[str]
     collection_slug: str
     collection_name: str
     file_path: str
@@ -147,14 +151,20 @@ def _is_urn_query(query_lower: str) -> bool:
     return query_lower.startswith("urn:")
 
 
-def _should_scan_metadata(query_lower: str, *, fts_available: bool) -> bool:
+def _should_scan_metadata(
+    query_lower: str,
+    *,
+    fts_available: bool,
+    hints: Optional[LegalQueryHints] = None,
+) -> bool:
     """Full-catalog metadata scan is O(n); skip when FTS can answer body queries."""
     if _is_urn_query(query_lower):
+        return True
+    if hints and hints.has_legal_reference:
         return True
     if not fts_available:
         return True
     tokens = _query_tokens(query_lower)
-    # Short queries may target titles, law numbers, or tipo labels.
     return len(tokens) <= 2
 
 
@@ -204,24 +214,82 @@ def _score_metadata_match(query_lower: str, record: ActRecord) -> float:
     return score
 
 
-def _fts_group_expr(tokens: List[str]) -> Optional[str]:
+def _score_legal_reference(record: ActRecord, hints: LegalQueryHints) -> float:
+    score = 0.0
+    urn = (record.urn or "").lower()
+    titolo = (record.titolo or "").lower()
+    codice = (record.codice_redazionale or "").upper()
+
+    if hints.urns and urn in [u.lower() for u in hints.urns]:
+        score += 1.0
+
+    for ref_codice in hints.codici_redazionali:
+        ref = ref_codice.upper()
+        if codice and (codice == ref or codice.endswith(ref) or ref.endswith(codice)):
+            score += 0.95
+
+    for numero, year in hints.law_refs:
+        if record.numero == numero and record.year == year:
+            score += 0.95
+        if numero in titolo and year in titolo:
+            score += 0.7
+
+    if "codice civile" in titolo and any(
+        term in hints.raw_query.lower() for term in ("codice civile", "cod. civile", "c.c.")
+    ):
+        score += 0.85
+
+    if hints.article_nums and "codice" in titolo:
+        score += 0.25
+
+    return score
+
+
+def _apply_collection_boost(record: ActRecord, vigente_only: bool) -> float:
+    boost = 0.0
+    slug = (record.collection_slug or "").lower()
+    tipo = (record.tipo or "").lower()
+    titolo = (record.titolo or "").lower()
+
+    if slug == codici_collection_slug():
+        boost += 0.5
+    if titolo.startswith("approvazione del testo del codice civile"):
+        boost += 0.45
+    elif "codice civile" in titolo or "codice di procedura civile" in titolo:
+        boost += 0.35
+    if tipo in {"legge", "regio decreto", "decreto legislativo"}:
+        boost += 0.15
+    if slug == abrogated_collection_slug():
+        boost -= 0.35 if vigente_only else 0.1
+    if "regolamento" in tipo or slug == "dpr":
+        boost -= 0.1
+    return boost
+
+
+def _fts_group_expr(tokens: List[str], *, relaxed: bool = False) -> Optional[str]:
     if not tokens:
         return None
     if len(tokens) == 1:
         return f'body : "{tokens[0]}"*'
+    if relaxed and len(tokens) >= 4:
+        pivot = max(2, len(tokens) // 2)
+        left = _fts_group_expr(tokens[:pivot], relaxed=False)
+        right = _fts_group_expr(tokens[pivot:], relaxed=False)
+        if left and right:
+            return f"({left}) OR ({right})"
     clauses = [f'body : "{token}"' for token in tokens[:-1]]
     clauses.append(f'body : "{tokens[-1]}"*')
     return " AND ".join(clauses)
 
 
-def _fts_query(query: str) -> Optional[str]:
+def _fts_query(query: str, *, relaxed: bool = False) -> Optional[str]:
     """Build an FTS5 MATCH expression (token/prefix based, body column only)."""
     groups = [_query_tokens(part) for part in _OR_SPLIT_RE.split(query)]
     groups = [g for g in groups if g]
     if not groups:
         return None
 
-    exprs = [expr for g in groups if (expr := _fts_group_expr(g))]
+    exprs = [expr for g in groups if (expr := _fts_group_expr(g, relaxed=relaxed))]
     if not exprs:
         return None
     if len(exprs) == 1:
@@ -294,6 +362,7 @@ class SearchCatalog:
                         numero=entry.get("numero"),
                         data_emanazione=entry.get("data_emanazione"),
                         year=entry.get("year"),
+                        codice_redazionale=entry.get("codice_redazionale"),
                         collection_slug=slug,
                         collection_name=collection_name,
                         file_path=str(collection_dir / rel_file),
@@ -374,7 +443,7 @@ class SearchCatalog:
 class FTSDatabase:
     """SQLite FTS5 index for act body text."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, processed_dir: Path = PROCESSED_DIR) -> None:
         self._processed_dir = processed_dir
@@ -441,6 +510,16 @@ class FTSDatabase:
                     """
                 )
                 conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS act_article_fts USING fts5(
+                        urn UNINDEXED,
+                        article_num UNINDEXED,
+                        body,
+                        tokenize='unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_acts_collection ON acts(collection_slug)"
                 )
                 conn.execute(
@@ -466,6 +545,13 @@ class FTSDatabase:
                 f"DELETE FROM act_body_fts WHERE urn IN ({placeholders})",
                 chunk,
             )
+            try:
+                conn.execute(
+                    f"DELETE FROM act_article_fts WHERE urn IN ({placeholders})",
+                    chunk,
+                )
+            except sqlite3.OperationalError:
+                pass
 
     def remove_collection(self, collection_slug: str) -> None:
         with self._lock:
@@ -523,6 +609,19 @@ class FTSDatabase:
                 "INSERT INTO act_body_fts(urn, body) VALUES (:urn, :body)",
                 rows,
             )
+            article_rows: List[Dict[str, Any]] = []
+            for row in rows:
+                for art in parse_articles_from_text(row.get("body") or ""):
+                    article_rows.append({
+                        "urn": row["urn"],
+                        "article_num": art.get("num") or "",
+                        "body": art.get("text") or "",
+                    })
+            if article_rows:
+                conn.executemany(
+                    "INSERT INTO act_article_fts(urn, article_num, body) VALUES (:urn, :article_num, :body)",
+                    article_rows,
+                )
             conn.commit()
         finally:
             if own_conn:
@@ -538,7 +637,7 @@ class FTSDatabase:
         collection: Optional[str] = None,
         after_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        fts_q = _fts_query(query)
+        fts_q = _fts_query(query, relaxed=len(_query_tokens(query)) >= 4)
         if not fts_q or not self.exists():
             return []
 
@@ -620,6 +719,22 @@ class SearchEngine:
                 return meta["slug"]
         return collection
 
+    def _record_to_hit(self, record: ActRecord, score: float, *, snippet: str = "") -> Dict[str, Any]:
+        return {
+            "file_path": record.file_path,
+            "urn": record.urn,
+            "titolo": record.titolo,
+            "tipo": record.tipo,
+            "emettitore": record.emettitore,
+            "year": record.year,
+            "numero": record.numero,
+            "data": record.data_emanazione,
+            "vigente": record.vigente,
+            "collection": record.collection_name,
+            "score": round(score, 3),
+            "snippet": snippet,
+        }
+
     def search(
         self,
         query: str,
@@ -633,33 +748,32 @@ class SearchEngine:
             return []
 
         t_total = time.perf_counter()
+        tokens = _query_tokens(query_lower)
+        hints = parse_legal_query(query, query_tokens=tokens)
         collection_slug = self._resolve_collection_slug(collection)
-        merged: Dict[str, Dict[str, Any]] = {}
+        if not collection_slug and hints.preferred_collections:
+            collection_slug = self._resolve_collection_slug(hints.preferred_collections[0])
 
+        merged: Dict[str, Dict[str, Any]] = {}
         fts_index_available = self.fts.exists()
         use_fts = _should_use_fts(query_lower, fts_available=fts_index_available)
         metadata_hits = 0
         metadata_ms = 0.0
 
-        if _is_urn_query(query_lower):
-            exact = self.catalog.get_by_urn(query_lower)
-            if exact is not None:
-                merged[exact.urn] = {
-                    "file_path": exact.file_path,
-                    "urn": exact.urn,
-                    "titolo": exact.titolo,
-                    "tipo": exact.tipo,
-                    "emettitore": exact.emettitore,
-                    "year": exact.year,
-                    "numero": exact.numero,
-                    "data": exact.data_emanazione,
-                    "vigente": exact.vigente,
-                    "collection": exact.collection_name,
-                    "score": 1.0,
-                    "snippet": exact.titolo[:300] if exact.titolo else "",
-                }
+        target_urns = list(hints.urns)
+        if _is_urn_query(query_lower) and query_lower not in target_urns:
+            target_urns.append(query_lower)
 
-        if _should_scan_metadata(query_lower, fts_available=fts_index_available):
+        for target_urn in target_urns:
+            exact = self.catalog.get_by_urn(target_urn)
+            if exact is not None:
+                merged[exact.urn] = self._record_to_hit(
+                    exact,
+                    1.0,
+                    snippet=exact.titolo[:300] if exact.titolo else "",
+                )
+
+        if _should_scan_metadata(query_lower, fts_available=fts_index_available, hints=hints):
             t0 = time.perf_counter()
             for record in self.catalog.iter_acts(
                 collection=collection_slug or collection,
@@ -667,31 +781,21 @@ class SearchEngine:
                 after_date=after_date,
             ):
                 score = _score_metadata_match(query_lower, record)
+                score += _score_legal_reference(record, hints)
                 if score <= 0:
                     continue
-                merged[record.urn] = {
-                    "file_path": record.file_path,
-                    "urn": record.urn,
-                    "titolo": record.titolo,
-                    "tipo": record.tipo,
-                    "emettitore": record.emettitore,
-                    "year": record.year,
-                    "numero": record.numero,
-                    "data": record.data_emanazione,
-                    "vigente": record.vigente,
-                    "collection": record.collection_name,
-                    "score": round(score, 3),
-                    "snippet": "",
-                }
+                score += _apply_collection_boost(record, vigente_only)
+                merged[record.urn] = self._record_to_hit(record, score)
             metadata_hits = len(merged)
             metadata_ms = (time.perf_counter() - t0) * 1000
 
         fts_ms = 0.0
         t0 = time.perf_counter()
+        fts_query = " ".join(hints.content_terms) if hints.content_terms else query
         fts_results: List[Dict[str, Any]] = []
         if use_fts:
             fts_results = self.fts.search(
-                query,
+                fts_query,
                 limit=limit,
                 vigente_only=vigente_only,
                 collection=collection_slug,
@@ -699,12 +803,16 @@ class SearchEngine:
             )
         for hit in fts_results:
             urn = hit["urn"]
+            record = self.catalog.get_by_urn(urn)
+            boost = _apply_collection_boost(record, vigente_only) if record else 0.0
+            if record:
+                boost += _score_legal_reference(record, hints)
+            final_score = round(hit["score"] + boost, 3)
             if urn in merged:
-                merged[urn]["score"] = round(merged[urn]["score"] + hit["score"], 3)
+                merged[urn]["score"] = round(merged[urn]["score"] + final_score, 3)
                 if hit["snippet"]:
                     merged[urn]["snippet"] = hit["snippet"]
             else:
-                record = self.catalog.get_by_urn(urn)
                 merged[urn] = {
                     "file_path": hit["file_path"],
                     "urn": urn,
@@ -716,7 +824,7 @@ class SearchEngine:
                     "data": hit["data"],
                     "vigente": hit["vigente"],
                     "collection": record.collection_name if record else hit["collection_slug"],
-                    "score": hit["score"],
+                    "score": final_score,
                     "snippet": hit["snippet"],
                 }
         fts_hits = len(fts_results)
@@ -781,6 +889,41 @@ class SearchEngine:
             return None
         parsed.setdefault("collection", record.collection_name)
         return parsed
+
+    def get_article(self, urn: str, article_num: str) -> Optional[Dict[str, Any]]:
+        if self.fts.exists():
+            with self.fts._lock:
+                conn = self.fts._read_connect()
+                try:
+                    row = conn.execute(
+                        """
+                        SELECT article_num, body
+                        FROM act_article_fts
+                        WHERE urn = ?
+                        """,
+                        (urn,),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    row = []
+            target = article_num.strip().lower().replace("–", "-")
+            for item in row:
+                num = (item["article_num"] or "").strip().lower().replace("–", "-")
+                if num == target or target in num or num.endswith(target):
+                    return {
+                        "urn": urn,
+                        "article_num": item["article_num"],
+                        "text": item["body"],
+                    }
+
+        doc = self.get_file_by_urn(urn)
+        if not doc:
+            return None
+        body = doc.get("body", "")
+        extracted = extract_article_from_body(body, article_num)
+        if extracted:
+            num, text = extracted
+            return {"urn": urn, "article_num": num, "text": text}
+        return None
 
 
 @lru_cache(maxsize=1)

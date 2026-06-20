@@ -108,11 +108,14 @@ def parse_dettaglio_atto(atto: Dict, source_file: str, *, urn: Optional[str] = N
     if anno and mese and giorno:
         data_emanazione = f"{int(anno):04d}-{int(mese):02d}-{int(giorno):02d}"
 
-    codice = None
+    codice = atto.get("codiceRedazionale") or atto.get("codice_redazionale")
     sotto = atto.get("sottoTitolo") or ""
-    codice_match = re.search(r"\((\d{2,3}[A-Z]?\d{3,6}R?)\)", sotto)
-    if codice_match:
-        codice = codice_match.group(1)
+    if not codice:
+        codice_match = re.search(r"\((\d{2,3}[A-Z]?\d{3,6}R?)\)", sotto)
+        if codice_match:
+            codice = codice_match.group(1)
+    if isinstance(codice, str) and re.fullmatch(r"\d{2}G\d{4}", codice.upper()):
+        codice = f"0{codice.upper()}"
 
     metadata: Dict = {
         "source_file": source_file,

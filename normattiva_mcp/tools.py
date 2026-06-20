@@ -11,6 +11,7 @@ from pydantic import AnyHttpUrl
 from normattiva_mcp.auth import StaticTokenVerifier
 from normattiva_mcp.observability import log_http_request, log_tool_call
 from rag.filesystem_search import (
+    get_article_by_urn,
     get_file_by_urn,
     list_ingested_collections,
     load_collection_index,
@@ -107,30 +108,25 @@ def get_tools_server(
     @log_tool_call
     def get_article(urn: str, article_num: str) -> Dict[str, Any]:
         """Get a specific article from a law by URN."""
-        import re
+        found = get_article_by_urn(urn, article_num)
+        if found:
+            doc = get_file_by_urn(urn)
+            return {
+                "urn": urn,
+                "article_num": found.get("article_num") or article_num,
+                "text": found.get("text", ""),
+                "source_file": doc.get("file_path") if doc else None,
+            }
 
         doc = get_file_by_urn(urn)
         if not doc:
-            return {"error": "Law not found"}
-
-        body = doc.get("body", "")
-        pattern = rf"(Art(?:icolo)?\.?\s*{re.escape(article_num)}[\s\-–]*)"
-        match = re.search(pattern, body, re.IGNORECASE)
-
-        if match:
-            start = match.start()
-            snippet = body[start : start + 800]
-            return {
-                "urn": urn,
-                "article_num": article_num,
-                "text": snippet,
-                "source_file": doc.get("file_path"),
-            }
+            return {"error": "Law not found", "urn": urn}
 
         return {
             "urn": urn,
             "article_num": article_num,
             "error": "Article not found in document",
+            "source_file": doc.get("file_path"),
         }
 
     @mcp.tool()
@@ -145,6 +141,7 @@ def get_tools_server(
         collection: str,
         limit: int = 50,
         query: Optional[str] = None,
+        include_body: bool = False,
     ) -> List[Dict[str, Any]]:
         """List acts in a collection using its index.json (fast lookup)."""
         index = load_collection_index(collection)
@@ -159,9 +156,16 @@ def get_tools_server(
                 if q in (act.get("titolo") or "").lower()
                 or q in (act.get("urn") or "").lower()
                 or q in (act.get("tipo") or "").lower()
+                or q in (act.get("codice_redazionale") or "").lower()
             ]
 
-        return acts[:limit]
+        trimmed: List[Dict[str, Any]] = []
+        for act in acts[:limit]:
+            row = dict(act)
+            if not include_body:
+                row.pop("body", None)
+            trimmed.append(row)
+        return trimmed
 
     @mcp.tool()
     @log_tool_call

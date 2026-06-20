@@ -116,6 +116,13 @@ def urn_to_filename(urn: str, max_stem: int = 180) -> str:
     return f"{stem[:budget]}_{digest}"
 
 
+def resolve_act_path(path: Path, *, overwrite: bool = False) -> Path:
+    """Return output path; overwrite canonical file when requested."""
+    if overwrite or not path.exists():
+        return path
+    return unique_path(path)
+
+
 def unique_path(path: Path) -> Path:
     """Avoid collisions by appending a numeric suffix before the extension."""
     if not path.exists():

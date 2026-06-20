@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import yaml
 
+from .chunker import ARTICLE_HEADING_RE, parse_articles_from_text
 from .paths import act_year, emettitore_label, tipo_slug
 
 
@@ -116,6 +117,72 @@ def parse_akn_file(xml_path: Path) -> Dict:
     return parse_akn_bytes(xml_path.read_bytes(), str(xml_path))
 
 
+def _extract_articles_from_element(art_el: ET.Element) -> Optional[Dict]:
+    num_el = _find_first(art_el, "num")
+    heading_el = _find_first(art_el, "heading")
+    article_num = _get_text(num_el)
+    article_heading = _get_text(heading_el)
+    article_text_parts = []
+    for node in art_el.iter():
+        if _local(node.tag) == "p" and node.text and node.text.strip():
+            article_text_parts.append(node.text.strip())
+    article_text = "\n".join(article_text_parts)
+    if not article_num and not article_text:
+        return None
+    return {
+        "num": article_num,
+        "heading": article_heading,
+        "text": article_text,
+    }
+
+
+def _extract_attachment_articles(act: ET.Element, root: ET.Element) -> List[Dict]:
+    """Extract consolidated code articles stored in AKN attachments."""
+    articles: List[Dict] = []
+    seen_nums: set[str] = set()
+
+    for att_el in _find_all_local(root, "attachment"):
+        text = _get_text(att_el).strip()
+        if not text or len(text) < 8:
+            continue
+
+        parsed_batch = parse_articles_from_text(text)
+        if parsed_batch:
+            for art in parsed_batch:
+                key = (art.get("num") or "").strip().lower()
+                if key and key in seen_nums:
+                    continue
+                if key:
+                    seen_nums.add(key)
+                articles.append(art)
+            continue
+
+        match = ARTICLE_HEADING_RE.match(text)
+        if match:
+            num = match.group(0).strip().rstrip(".")
+            key = num.lower()
+            if key in seen_nums:
+                continue
+            seen_nums.add(key)
+            articles.append({
+                "num": num,
+                "heading": "",
+                "text": text[match.end():].strip() or text,
+            })
+
+    return articles
+
+
+def _should_use_attachment_articles(main_articles: List[Dict], root: ET.Element) -> bool:
+    attachments = _find_all_local(root, "attachment")
+    if len(attachments) < 10:
+        return False
+    if len(main_articles) <= 5:
+        return True
+    main_text_len = sum(len(a.get("text") or "") for a in main_articles)
+    return main_text_len < 5_000 and len(attachments) > len(main_articles)
+
+
 def _parse_akn_root_element(root: ET.Element, source_file: str) -> Dict:
     act = _find_first(root, "act") or root
 
@@ -190,21 +257,15 @@ def _parse_akn_root_element(root: ET.Element, source_file: str) -> Dict:
         article_elements = _find_all_local(act, "article")
 
     for art_el in article_elements:
-        num_el = _find_first(art_el, "num")
-        heading_el = _find_first(art_el, "heading")
-        article_num = _get_text(num_el)
-        article_heading = _get_text(heading_el)
-        article_text_parts = []
-        for node in art_el.iter():
-            if _local(node.tag) == "p" and node.text and node.text.strip():
-                article_text_parts.append(node.text.strip())
-        article_text = "\n".join(article_text_parts)
-        if article_num or article_text:
-            articles.append({
-                "num": article_num,
-                "heading": article_heading,
-                "text": article_text,
-            })
+        parsed_art = _extract_articles_from_element(art_el)
+        if parsed_art:
+            articles.append(parsed_art)
+
+    if _should_use_attachment_articles(articles, root):
+        attachment_articles = _extract_attachment_articles(act, root)
+        if attachment_articles:
+            articles = attachment_articles
+            metadata["parse_source"] = metadata.get("parse_source") or "akn_attachments"
 
     body_text = ""
     if not articles:
