@@ -67,6 +67,7 @@ def recover_collection(
     pending = []
     scanned = 0
     no_ids = 0
+    at_limit = 0
     print(f"Scanning {zip_path} for 1MB-truncated XML...")
     with client.open_akn_zip(zip_path) as (zip_file, members):
         if limit is not None:
@@ -76,6 +77,7 @@ def recover_collection(
             info = zip_file.getinfo(member_name)
             if info.file_size != ZIP_XML_TRUNCATION_BYTES:
                 continue
+            at_limit += 1
             act = truncated_act_from_zip_member(
                 member_name,
                 zip_path=zip_path,
@@ -89,9 +91,17 @@ def recover_collection(
 
     print(
         f"Found {len(pending):,} recoverable truncated acts "
-        f"(scanned {scanned:,} XML members; {no_ids:,} truncated without identifiers)"
+        f"(scanned {scanned:,} XML members; {at_limit:,} at exactly 1 MB; "
+        f"{no_ids:,} at 1 MB without identifiers)"
     )
     if not pending:
+        if at_limit == 0:
+            print(
+                "  No XML files are exactly 1 MB in this ZIP. Normattiva no longer "
+                "appears to apply the old export cap here. Articles that end mid-sentence "
+                "(e.g. \"di cui all'\") are usually a parser issue — re-ingest with "
+                "--no-skip-existing after updating akn_parser."
+            )
         return RecoveryResult()
 
     printed_errors = 0

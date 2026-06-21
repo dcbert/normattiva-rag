@@ -187,11 +187,13 @@ def complete_corpus(
     if not skip_reprocess:
         def reprocess_priority() -> str:
             done = []
+            logged_validation_warnings: set[str] = set()
             for collection in reprocess:
                 run_collection_ingestion(
                     collection,
                     skip_existing=False,
                     update=update_zips,
+                    logged_validation_warnings=logged_validation_warnings,
                 )
                 done.append(collection)
             return ", ".join(done)
@@ -356,13 +358,13 @@ Examples:
         "--exclude",
         nargs="*",
         default=None,
-        help="Extra collections to exclude from --all ingest",
+        help="Extra collections to exclude from --all ingest (added to defaults)",
     )
     parser.add_argument(
         "--include",
         nargs="*",
         default=None,
-        help="Re-include default-excluded collections (e.g. 'Regi decreti')",
+        help="Re-include default-excluded historical/repealed collections",
     )
     parser.add_argument(
         "--no-verify",

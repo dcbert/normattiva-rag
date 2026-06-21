@@ -4,14 +4,6 @@ from __future__ import annotations
 
 from typing import Dict, Optional
 
-_CONSOLIDATED_CODE_MARKERS = (
-    "codice civile",
-    "codice di procedura civile",
-    "codice penale",
-    "codice della navigazione",
-    "disposizioni per l'attuazione del codice civile",
-)
-
 _CONSOLIDATED_CODICI = frozenset({
     "042U0262",
     "040U1443",
@@ -19,6 +11,25 @@ _CONSOLIDATED_CODICI = frozenset({
     "030U1398",
     "042U0327",
 })
+
+_APPROVAL_TITLE_PHRASES = (
+    "approvazione del testo del codice",
+    "approvazione del codice",
+    "testo unico del",
+    "testo coordinato",
+    "disposizioni per l'attuazione del codice civile",
+)
+
+
+def _looks_like_consolidated_code(titolo: str, codice: str) -> bool:
+    if codice in _CONSOLIDATED_CODICI:
+        return True
+
+    titolo_lower = titolo.lower()
+    if any(phrase in titolo_lower for phrase in _APPROVAL_TITLE_PHRASES):
+        return True
+
+    return "codice" in titolo_lower and "approvazione" in titolo_lower
 
 
 def _article_text_len(parsed: Dict) -> int:
@@ -38,17 +49,12 @@ def is_incomplete_consolidated_code(
     if parsed.get("error"):
         return False
 
-    titolo = (parsed.get("titolo") or "").lower()
+    titolo = parsed.get("titolo") or ""
     codice = (parsed.get("codice_redazionale") or "").upper()
     article_count = len(parsed.get("articles") or [])
     text_len = _article_text_len(parsed)
 
-    looks_like_code = (
-        codice in _CONSOLIDATED_CODICI
-        or any(marker in titolo for marker in _CONSOLIDATED_CODE_MARKERS)
-        or ("codice" in titolo and "approvazione" in titolo)
-    )
-    if not looks_like_code:
+    if not _looks_like_consolidated_code(titolo, codice):
         return False
 
     if article_count >= 100 and text_len >= 50_000:

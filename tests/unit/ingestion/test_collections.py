@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import unittest
 
-from normattiva.ingestion.collections import merge_collections_by_name, pick_formato_richiesta
+from normattiva.ingestion.collections import (
+    DEFAULT_INGEST_EXCLUDED,
+    merge_collections_by_name,
+    pick_formato_richiesta,
+    resolve_ingest_exclusions,
+)
 
 
 class CollectionsTests(unittest.TestCase):
@@ -25,3 +30,17 @@ class CollectionsTests(unittest.TestCase):
         codici = next(m for m in merged if m["nomeCollezione"] == "Codici")
         self.assertEqual(codici["formatoCollezione"], "V")
         self.assertEqual(codici["numeroAtti"], 2)
+
+    def test_default_ingest_exclusions_cover_historical_corpora(self) -> None:
+        self.assertIn("Regi decreti", DEFAULT_INGEST_EXCLUDED)
+        self.assertIn("Atti normativi abrogati (in originale)", DEFAULT_INGEST_EXCLUDED)
+        self.assertIn("DL decaduti", DEFAULT_INGEST_EXCLUDED)
+
+    def test_resolve_ingest_exclusions_include_override(self) -> None:
+        excluded = resolve_ingest_exclusions(include=["Regi decreti"])
+        self.assertNotIn("regi decreti", excluded)
+        self.assertIn("dl decaduti", excluded)
+
+    def test_resolve_ingest_exclusions_extra_exclude(self) -> None:
+        excluded = resolve_ingest_exclusions(exclude=["Codici"])
+        self.assertIn("codici", excluded)

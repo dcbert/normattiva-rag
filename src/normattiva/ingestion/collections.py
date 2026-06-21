@@ -1,7 +1,31 @@
 """Helpers for Normattiva predefined collections."""
 
 from collections import defaultdict
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
+
+# Historical / repealed corpora skipped by default on `--all` ingest.
+# Keeps the corpus focused on currently applicable law (Codici, leggi, DPR, regolamenti, …).
+DEFAULT_INGEST_EXCLUDED: tuple[str, ...] = (
+    "Atti normativi abrogati (in originale)",
+    "Regi decreti",
+    "DL decaduti",
+    "DL proroghe",
+    "Decreti legislativi luogotenenziali",
+    "Regi decreti legislativi",
+    "Leggi di ratifica",
+)
+
+
+def resolve_ingest_exclusions(
+    *,
+    exclude: Optional[List[str]] = None,
+    include: Optional[List[str]] = None,
+) -> Set[str]:
+    """Return normalized collection names to skip during a bulk ingest."""
+    excluded = {name.strip().lower() for name in DEFAULT_INGEST_EXCLUDED}
+    excluded.update(name.strip().lower() for name in (exclude or []))
+    included = {name.strip().lower() for name in (include or [])}
+    return excluded - included
 
 
 def pick_formato_richiesta(codes: set[str]) -> str:

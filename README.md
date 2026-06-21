@@ -77,7 +77,7 @@ The AKN parser extracts **consolidated codes** (Codice Civile, CPC, etc.) from `
 ./scripts/setup.sh ingest --collection "Codici"
 ./scripts/setup.sh ingest --all
 ./scripts/setup.sh ingest --all --update          # re-download ZIPs
-./scripts/setup.sh ingest --all --exclude "Regi decreti"
+./scripts/setup.sh ingest --all
 
 # Or locally
 source .venv/bin/activate
@@ -90,11 +90,14 @@ Pipeline flags:
 | Flag | Description |
 |------|-------------|
 | `--collection NAME` | Single collection (API name, e.g. `"Decreti Legislativi"`) |
-| `--all` | All predefined collections (`Regi decreti` excluded by default) |
+| `--all` | All predefined collections (historical/repealed collections excluded by default; see below) |
 | `--limit N` | Process only first N acts per collection |
 | `--update` | Re-download ZIPs even if cached in `data/raw/` |
 | `--no-skip-existing` | Overwrite canonical `.md` files (required to refresh consolidated codes) |
-| `--exclude NAME …` | Skip collections when using `--all` |
+| `--exclude NAME …` | Skip extra collections when using `--all` |
+| `--include NAME …` | Re-include a default-excluded collection |
+
+**Excluded by default on `--all`** (not needed for current-law Q&A): `Atti normativi abrogati (in originale)`, `Regi decreti`, `DL decaduti`, `DL proroghe`, `Decreti legislativi luogotenenziali`, `Regi decreti legislativi`, `Leggi di ratifica`. Re-include with `--include "Regi decreti"` etc.
 | `--tipo V\|O\|M` | Normattiva format type (default: auto / `V`) |
 
 Maintenance utilities:

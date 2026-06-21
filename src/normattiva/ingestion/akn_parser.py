@@ -117,16 +117,34 @@ def parse_akn_file(xml_path: Path) -> Dict:
     return parse_akn_bytes(xml_path.read_bytes(), str(xml_path))
 
 
+def _extract_article_body_text(art_el: ET.Element) -> str:
+    """Collect article body text from AKN paragraph and p elements."""
+    paragraphs = [el for el in art_el if _local(el.tag) == "paragraph"]
+    if not paragraphs:
+        paragraphs = _find_all_local(art_el, "paragraph")
+
+    parts: List[str] = []
+    if paragraphs:
+        for para in paragraphs:
+            text = _get_text(para)
+            if text:
+                parts.append(text)
+        return "\n\n".join(parts)
+
+    for node in art_el.iter():
+        if _local(node.tag) == "p":
+            text = _get_text(node)
+            if text:
+                parts.append(text)
+    return "\n\n".join(parts)
+
+
 def _extract_articles_from_element(art_el: ET.Element) -> Optional[Dict]:
     num_el = _find_first(art_el, "num")
     heading_el = _find_first(art_el, "heading")
     article_num = _get_text(num_el)
     article_heading = _get_text(heading_el)
-    article_text_parts = []
-    for node in art_el.iter():
-        if _local(node.tag) == "p" and node.text and node.text.strip():
-            article_text_parts.append(node.text.strip())
-    article_text = "\n".join(article_text_parts)
+    article_text = _extract_article_body_text(art_el)
     if not article_num and not article_text:
         return None
     return {

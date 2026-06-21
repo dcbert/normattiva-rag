@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .akn_parser import convert_to_markdown_with_frontmatter, parse_akn_bytes
-from .collections import merge_collections_by_name
+from .collections import merge_collections_by_name, resolve_ingest_exclusions
 from .normattiva_client import NormattivaClient
 from .truncated_fallback import extract_act_identifiers
 from .truncated_fallback import ZIP_XML_TRUNCATION_BYTES
@@ -59,8 +59,6 @@ ERRORS_LOG = DATA_DIR / "ingestion_errors.jsonl"
 MANIFEST_FILE = "manifest.json"
 INDEX_FILE = "index.json"
 STAGE_COUNT = 5
-# Skipped by default on --all: ~91k acts, almost all 1MB-truncated (slow API recovery).
-DEFAULT_ALL_EXCLUDED = ("Regi decreti",)
 
 
 def _utc_now() -> str:
@@ -106,7 +104,14 @@ def _log_ingestion_error(
     error: str,
     *,
     errors: Optional[List[Dict]] = None,
+    logged_keys: Optional[set[str]] = None,
+    dedup_key: Optional[str] = None,
 ) -> None:
+    if dedup_key is not None and logged_keys is not None:
+        if dedup_key in logged_keys:
+            return
+        logged_keys.add(dedup_key)
+
     entry = {
         "timestamp": _utc_now(),
         "collection": collection,
@@ -286,6 +291,7 @@ def run_collection_ingestion(
     client: Optional[NormattivaClient] = None,
     nested_progress: bool = False,
     progress_position: Optional[int] = 1,
+    logged_validation_warnings: Optional[set[str]] = None,
 ) -> Path:
     """Download a collection, parse AKN, and save as Markdown files."""
     client = client or NormattivaClient()
@@ -455,6 +461,8 @@ def run_collection_ingestion(
                                 source_label,
                                 incomplete,
                                 errors=errors,
+                                logged_keys=logged_validation_warnings,
+                                dedup_key=member_name,
                             )
 
                         md_path = resolve_act_path(
@@ -569,7 +577,11 @@ def run_collection_ingestion(
                 time.perf_counter() - recovery_t0,
             )
         else:
-            log_info("No truncated acts — stage skipped", indent=1)
+            log_info(
+                "No 1 MB-truncated ZIP members — API recovery skipped "
+                "(truncated article text in markdown needs a parser fix + re-ingest)",
+                indent=1,
+            )
 
     with timed_stage(4, STAGE_COUNT, "Write index.json and manifest") as metadata_t0:
         _write_collection_index(collection_id, collection_dir, tipo, index_entries)
@@ -625,10 +637,7 @@ def run_all_collections(
     client = NormattivaClient()
     raw = client.list_predefined_collections()
     collections = merge_collections_by_name(raw)
-    exclude_set = {name.strip().lower() for name in DEFAULT_ALL_EXCLUDED}
-    exclude_set.update(name.strip().lower() for name in (exclude or []))
-    include_set = {name.strip().lower() for name in (include or [])}
-    exclude_set -= include_set
+    exclude_set = resolve_ingest_exclusions(exclude=exclude, include=include)
 
     selected = [
         c for c in collections
@@ -649,6 +658,7 @@ def run_all_collections(
     emit(f"{'=' * 72}")
 
     failures: List[str] = []
+    logged_validation_warnings: set[str] = set()
     try:
         with task_bar(
             selected,
@@ -672,6 +682,7 @@ def run_all_collections(
                         client=client,
                         nested_progress=True,
                         progress_position=1,
+                        logged_validation_warnings=logged_validation_warnings,
                     )
                 except Exception as e:
                     emit(f"\n✗ Failed collection {name}: {e}")
@@ -703,7 +714,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Ingest all predefined collections (Regi decreti excluded by default)",
+        help="Ingest all predefined collections (historical/repealed collections excluded by default)",
     )
     parser.add_argument("--tipo", default=None, choices=["V", "O", "M"],
                         help="Formato richiesta (default: auto per collection, or V)")
@@ -725,7 +736,7 @@ def main():
         "--include",
         nargs="*",
         default=[],
-        help="Re-include default-skipped collections when using --all (e.g. 'Regi decreti')",
+        help="Re-include default-skipped collections when using --all",
     )
     args = parser.parse_args()
 

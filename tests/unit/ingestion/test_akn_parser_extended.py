@@ -147,6 +147,46 @@ class AknParserExtendedTests(unittest.TestCase):
             self.assertTrue(out.exists())
             self.assertIn("Primo articolo", out.read_text(encoding="utf-8"))
 
+    def test_paragraph_text_with_nested_refs(self) -> None:
+        xml = f"""<?xml version="1.0"?>
+<akomaNtoso xmlns="{AKN_NS}">
+  <act>
+    <body>
+      <article eId="art_1">
+        <num>Art. 1.</num>
+        <paragraph>
+          <content>
+            <p>Il testo dell'<ref>art. 185 del Codice di procedura civile</ref> e' sostituito dal seguente.</p>
+          </content>
+        </paragraph>
+      </article>
+    </body>
+  </act>
+</akomaNtoso>"""
+        parsed = parse_akn_bytes(xml.encode("utf-8"), "nested.xml")
+        text = parsed["articles"][0]["text"]
+        self.assertIn("art. 185 del Codice di procedura civile", text)
+        self.assertIn("sostituito", text)
+
+    def test_abrogated_act_in_paragraph_only(self) -> None:
+        xml = f"""<?xml version="1.0"?>
+<akomaNtoso xmlns="{AKN_NS}">
+  <act>
+    <body>
+      <article eId="art_1">
+        <num>Art. 1.</num>
+        <paragraph>
+          <content>
+            <p>((PROVVEDIMENTO ABROGATO DAL D.L. 25 GIUGNO 2008, N. 112))</p>
+          </content>
+        </paragraph>
+      </article>
+    </body>
+  </act>
+</akomaNtoso>"""
+        parsed = parse_akn_bytes(xml.encode("utf-8"), "abrogated.xml")
+        self.assertIn("ABROGATO", parsed["articles"][0]["text"])
+
     def test_nrdfa_title_span(self) -> None:
         xml = f"""<?xml version="1.0"?>
 <akomaNtoso xmlns="{AKN_NS}" xmlns:nrdfa="{NRDFA_NS}">

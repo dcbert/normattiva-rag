@@ -137,7 +137,7 @@ python -m ingestion.pipeline --collection "Codici"
 python -m ingestion.pipeline --all
 python -m ingestion.pipeline --all --update
 python -m ingestion.pipeline --collection "Codici" --no-skip-existing
-python -m ingestion.pipeline --all --exclude "Regi decreti" --limit 100
+python -m ingestion.pipeline --all --limit 100
 ```
 
 By default:
