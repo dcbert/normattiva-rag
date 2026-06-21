@@ -57,3 +57,18 @@ class ChunkerTests(unittest.TestCase):
         arts = parse_articles_from_text(body)
         self.assertEqual(len(arts), 1)
         self.assertIn("Testo", arts[0]["text"])
+
+    def test_inline_article_reference_does_not_split(self) -> None:
+        body = (
+            "Articolo 3 \n \n 1. Dopo l'entrata in vigore del presente accordo "
+            "in conformita' dell'articolo 4, al Comitato dei Ministri.\n\n"
+            "Articolo 5 \n \n 1. Il presente accordo entrera' in vigore "
+            "in base alle disposizioni dell'articolo 6 del trattato."
+        )
+        arts = parse_articles_from_text(body)
+        self.assertEqual(len(arts), 2)
+        self.assertEqual(arts[0]["num"], "Articolo 3")
+        self.assertIn("articolo 4, al Comitato", arts[0]["text"])
+        self.assertNotIn("articolo 4", arts[0]["num"].lower())
+        self.assertEqual(arts[1]["num"], "Articolo 5")
+        self.assertIn("articolo 6 del trattato", arts[1]["text"])

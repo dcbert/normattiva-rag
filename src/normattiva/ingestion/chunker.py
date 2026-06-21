@@ -12,9 +12,19 @@ ARTICLE_HEADING_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+ARTICLE_HEADING_TOKEN_RE = re.compile(
+    r"\*{0,2}Art(?:icolo)?\.?\s*\d+(?:\s*[-–]\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|\d+))*"
+    r"(?:\s*[-–]\s*\d+)?\s*\.?\s*\*{0,2}$",
+)
+
+# Only split on line-start headings (capital "Art…"). Inline cross-references such as
+# "dell'articolo 4" must not start a new article chunk.
 ARTICLE_SPLIT_RE = re.compile(
-    r"(\*{0,2}Art(?:icolo)?\.?\s*\d+(?:\s*[-–]\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|\d+))*\*{0,2})",
-    re.IGNORECASE,
+    r"(?:^|\n)\s*"
+    r"(\*{0,2}Art(?:icolo)?\.?\s*\d+(?:\s*[-–]\s*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|decies|\d+))*)"
+    r"(?:\s*[-–]\s*\d+)?\s*\.?"
+    r"\s*\*{0,2}",
+    re.MULTILINE,
 )
 
 
@@ -33,9 +43,9 @@ def parse_articles_from_text(text: str) -> List[Dict[str, str]]:
     idx = 0
     while idx < len(parts):
         part = parts[idx].strip()
-        if part and ARTICLE_SPLIT_RE.fullmatch(part):
+        if part and ARTICLE_HEADING_TOKEN_RE.fullmatch(part):
             num = part.rstrip(".")
-            body = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
+            body = (parts[idx + 1] or "").strip() if idx + 1 < len(parts) else ""
             if num or body:
                 articles.append({"num": num, "heading": "", "text": body})
             idx += 2
@@ -77,13 +87,11 @@ def chunk_by_article(parsed_act: Dict) -> List[Dict]:
     chunks = []
 
     parts = ARTICLE_SPLIT_RE.split(body)
-    article_pattern = ARTICLE_SPLIT_RE
-
     current_article = " preamble or general provisions"
     current_text = ""
 
     for i, part in enumerate(parts):
-        if article_pattern.match(part):
+        if part and ARTICLE_HEADING_TOKEN_RE.fullmatch(part.strip()):
             if current_text.strip():
                 chunks.append({
                     "chunk_type": "article",
@@ -94,7 +102,7 @@ def chunk_by_article(parsed_act: Dict) -> List[Dict]:
             current_article = part
             current_text = ""
         else:
-            current_text += part + "\n"
+            current_text += (part or "") + "\n"
 
     # Add last chunk
     if current_text.strip():
